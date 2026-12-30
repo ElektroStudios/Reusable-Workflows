@@ -2,6 +2,7 @@
 
 import importlib.util
 import io
+import hashlib
 import json
 import os
 import shutil
@@ -122,6 +123,28 @@ class SecretScanTests(unittest.TestCase):
         self.assertEqual(SCAN.sanitized_finding("Example/Other", "history", finding)["priority"], "generic")
         self.assertEqual(SCAN.group_findings([known, SCAN.sanitized_finding("Example/Other", "history", finding)])[0]["priority"], "generic")
 
+    def test_reviewed_source_survives_line_and_commit_changes_but_not_content_changes(self):
+        repo = "Example/Repo"
+        line = "reviewed public example"
+        digest = hashlib.sha256(line.encode("utf-8")).hexdigest()
+        finding = {"Secret": "example", "RuleID": "generic-api-key",
+                   "File": "example.txt", "StartLine": 2, "EndLine": 2, "Commit": "b" * 40}
+        with patch.object(SCAN, "REVIEWED_SOURCE", frozenset({(repo, "example.txt", finding["RuleID"], digest)})):
+            known = SCAN.sanitized_finding(repo, "current", finding, (["new line", line], None))
+            changed = SCAN.sanitized_finding(repo, "current", finding, (["new line", line + " changed"], None))
+            unrelated = SCAN.sanitized_finding("Example/Other", "current", finding, (["new line", line], None))
+        self.assertEqual(known["priority"], "reviewed-fixture")
+        self.assertEqual(changed["priority"], "generic")
+        self.assertEqual(unrelated["priority"], "generic")
+        self.assertEqual(SCAN.group_findings([known]), [])
+        self.assertEqual(len(SCAN.group_findings([known, changed])[0]["occurrences"]), 1)
+
+    def test_reviewed_location_with_missing_value_is_not_reported(self):
+        repo, file, commit, rule, first, last = next(iter(SCAN.REVIEWED_LOCATIONS))
+        finding = {"File": file, "Commit": commit, "RuleID": rule,
+                   "StartLine": first, "EndLine": last}
+        self.assertEqual(SCAN.group_findings([SCAN.sanitized_finding(repo, "history", finding)]), [])
+
     def test_context_classifies_sha256_manifest_but_not_other_fields(self):
         value = "ab12" * 16
         doc = {"skills": {"example": {"sha256": {"references/api.md": value},
@@ -179,6 +202,8 @@ class SecretScanTests(unittest.TestCase):
             self.assertIn('id="repoSearch"', page)
             self.assertIn('id="findingPager"', page)
             self.assertIn('id="priority"', page)
+            self.assertNotIn("Known non-secret", page)
+            self.assertNotIn("reviewed-fixture", page)
             if shutil.which("node"):
                 script = page.split("<script>", 1)[1].split("</script>", 1)[0]
                 subprocess.run(["node", "--check"], input=script, text=True, check=True,
