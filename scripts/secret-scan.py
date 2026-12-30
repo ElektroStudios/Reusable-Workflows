@@ -248,7 +248,7 @@ def scan_repository(owner, entry, mode, scanner):
     return result, details
 
 
-def write_report(output, mode, results):
+def write_report(output, mode, results, groups=None):
     results = sorted(results, key=lambda item: item["repository"].casefold())
     counts = {}
     totals = {}
@@ -259,6 +259,9 @@ def write_report(output, mode, results):
         totals[scope] = sum(scan["findings"] or 0 for scan in scans)
     document = {"schemaVersion": 2, "mode": mode, "repositories": len(results),
                 "counts": counts, "findings": totals, "results": results}
+    if groups is not None:
+        document["distinctCandidates"] = {priority: sum(group["priority"] == priority for group in groups)
+                                          for priority in ("specific-pattern", "generic", "reviewed-fixture")}
     output.mkdir(parents=True, exist_ok=True)
     temporary = output / "SUMMARY.tmp"
     temporary.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
@@ -269,6 +272,13 @@ def write_report(output, mode, results):
     for scope in scopes_for(mode):
         count = counts[scope]
         lines.append(f"| {scope} | {count['findings']} | {totals[scope]} | {count['error']} | {count['pending']} |")
+    if groups is not None:
+        categories = document["distinctCandidates"]
+        lines.extend(["", "## Distinct candidates (duplicates grouped)", "",
+                      f"- Specific credential patterns, review first: **{categories['specific-pattern']}**",
+                      f"- Generic heuristic matches, uncertain: **{categories['generic']}**",
+                      f"- Reviewed harmless test fixtures: **{categories['reviewed-fixture']}**",
+                      "", "These categories are not confirmation that a credential is valid or active."])
     lines.extend(["", "## What to do next", "",
                   "Download the **secret-audit** artifact, extract the outer ZIP, then open "
                   "**FINDINGS.7z** with 7-Zip using your report password. Open FINDINGS.html "
@@ -417,7 +427,8 @@ def main():
             counts = ", ".join(f"{scope}: {scan['status']} ({scan['findings'] if scan['findings'] is not None else '-'})"
                                for scope, scan in results[name]["scans"].items())
             print(f"Completed: {name} | {counts}", flush=True)
-    document = write_report(args.output, args.mode, results.values())
+    groups = group_findings(details)
+    document = write_report(args.output, args.mode, results.values(), groups)
     try:
         encrypt_report(args.output, document, details, password, archiver)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
@@ -426,7 +437,6 @@ def main():
     if any(count["error"] or count["pending"] for count in document["counts"].values()):
         print("Audit incomplete: one or more scans failed. See the report.", flush=True)
         return 2
-    groups = group_findings(details)
     unresolved = sum(group["priority"] != "reviewed-fixture" for group in groups)
     if unresolved:
         print(f"::warning::{unresolved} distinct unverified candidates. Review specific patterns first in the encrypted report.", flush=True)

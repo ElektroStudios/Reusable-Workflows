@@ -175,6 +175,20 @@ class SecretScanTests(unittest.TestCase):
             self.assertEqual(result["scans"]["current"], SCAN.status("clean", 0))
             self.assertTrue(all(item["scope"] == "history" for item in details))
             self.assertTrue(all(item["file"] == "config.txt" for item in details))
+            (source / "config.txt").write_text(
+                'api_key = "' + "aZ9v" + "B2rQ7sX4mN8cT1kP6wE3jH5u" + '"\n', encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "Repeat synthetic fixture")
+            with patch.object(SCAN, "run_quiet", side_effect=local_clone):
+                result, details = SCAN.scan_repository("Example", ENTRY, "both", scanner)
+            self.assertEqual(result["scans"]["current"]["status"], "findings", result)
+            groups = SCAN.group_findings(details)
+            self.assertEqual(len(groups), 1)
+            self.assertTrue(groups[0]["current"])
+            self.assertGreaterEqual(len(groups[0]["occurrences"]), 2)
+            report = SCAN.write_report(root / "summary", "both", [result], groups)
+            self.assertEqual(sum(report["distinctCandidates"].values()), 1)
+            self.assertNotIn(details[0]["_group"], json.dumps(report))
 
     def test_password_validation_preserves_nonempty_passwords(self):
         for value in ("a", "short", " " * 3, "  password with spaces  ", "contraseña ñ 🔑", "a" * 256, "INVALID-REPORT-PASSWORD"):
