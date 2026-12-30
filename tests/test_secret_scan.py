@@ -94,6 +94,34 @@ class SecretScanTests(unittest.TestCase):
         self.assertNotIn("fixture", json.dumps(details))
         self.assertNotIn("config.txt", json.dumps(result))
 
+    def test_grouping_distinguishes_values_and_prioritizes_specific_patterns(self):
+        def finding(value, rule="generic-api-key", file="config.txt"):
+            return {"Secret": value, "RuleID": rule, "File": file, "StartLine": 2,
+                    "EndLine": 2, "Commit": "a" * 40}
+        first = SCAN.sanitized_finding("Example/A", "current", finding("fixture-one"))
+        repeated = SCAN.sanitized_finding("Example/B", "history", finding("fixture-one"))
+        second = SCAN.sanitized_finding("Example/A", "history", finding("fixture-two", "github-pat"))
+        groups = SCAN.group_findings([first, repeated, second])
+        self.assertEqual(len(groups), 2)
+        self.assertEqual(groups[0]["priority"], "specific-pattern")
+        self.assertEqual(len(groups[1]["occurrences"]), 2)
+        self.assertTrue(groups[1]["current"])
+        self.assertNotIn(first["_group"], json.dumps(groups))
+        self.assertNotIn("fixture-one", json.dumps(groups))
+
+    def test_reviewed_fixture_is_exact_not_a_blanket_test_exclusion(self):
+        finding = {"Secret": "0123456789abcdef" + "abcdef0123456789",
+                   "RuleID": "generic-api-key",
+                   "File": "Source/PS3QuickDiscDecryptor.Tests/DecryptionFileTests.vb",
+                   "StartLine": 22, "EndLine": 22, "Commit": "a" * 40}
+        repo = "ElektroStudios/PS3-Quick-Disc-Decryptor"
+        known = SCAN.sanitized_finding(repo, "current", finding)
+        changed = SCAN.sanitized_finding(repo, "current", dict(finding, Secret="different"))
+        self.assertEqual(known["priority"], "reviewed-fixture")
+        self.assertEqual(changed["priority"], "generic")
+        self.assertEqual(SCAN.sanitized_finding("Example/Other", "history", finding)["priority"], "generic")
+        self.assertEqual(SCAN.group_findings([known, SCAN.sanitized_finding("Example/Other", "history", finding)])[0]["priority"], "generic")
+
     def test_scanner_errors_are_not_reported_as_clean(self):
         with patch.object(SCAN, "run_quiet", side_effect=[0, 0, 2]):
             result, details = SCAN.scan_repository("Example", ENTRY, "history", "/fake/scanner")
@@ -147,6 +175,20 @@ class SecretScanTests(unittest.TestCase):
             self.assertEqual(result["scans"]["current"], SCAN.status("clean", 0))
             self.assertTrue(all(item["scope"] == "history" for item in details))
             self.assertTrue(all(item["file"] == "config.txt" for item in details))
+            (source / "config.txt").write_text(
+                'api_key = "' + "aZ9v" + "B2rQ7sX4mN8cT1kP6wE3jH5u" + '"\n', encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "Repeat synthetic fixture")
+            with patch.object(SCAN, "run_quiet", side_effect=local_clone):
+                result, details = SCAN.scan_repository("Example", ENTRY, "both", scanner)
+            self.assertEqual(result["scans"]["current"]["status"], "findings", result)
+            groups = SCAN.group_findings(details)
+            self.assertEqual(len(groups), 1)
+            self.assertTrue(groups[0]["current"])
+            self.assertGreaterEqual(len(groups[0]["occurrences"]), 2)
+            report = SCAN.write_report(root / "summary", "both", [result], groups)
+            self.assertEqual(sum(report["distinctCandidates"].values()), 1)
+            self.assertNotIn(details[0]["_group"], json.dumps(report))
 
     def test_password_validation_preserves_nonempty_passwords(self):
         for value in ("a", "short", " " * 3, "  password with spaces  ", "contraseña ñ 🔑", "a" * 256, "INVALID-REPORT-PASSWORD"):
@@ -179,7 +221,8 @@ class SecretScanTests(unittest.TestCase):
             document = SCAN.write_report(output, "both", [SCAN.new_result("Example", ENTRY, "both")])
             details = [{"repository": "Example/Repo", "scope": "current",
                         "file": "<script>alert(1)</script>", "startLine": 42, "endLine": 43,
-                        "rule": "generic-api-key", "commit": "a" * 40}]
+                        "rule": "generic-api-key", "commit": "a" * 40,
+                        "priority": "generic", "context": "Unverified candidate", "_group": "test-internal-id"}]
             SCAN.encrypt_report(output, document, details, PASSWORD, archiver)
             archive = output / "FINDINGS.7z"
             self.assertEqual(set(path.name for path in output.iterdir()),
@@ -191,7 +234,8 @@ class SecretScanTests(unittest.TestCase):
             self.assertEqual(SCAN.run_quiet([archiver, "x", f"-p{PASSWORD}",
                                             f"-o{extracted}", "-y", str(archive)], root, 120), 0)
             restored = json.loads((extracted / "FINDINGS.json").read_text())
-            self.assertEqual(restored["findings"], details)
+            self.assertEqual(restored["findings"], [{k: v for k, v in details[0].items() if k != "_group"}])
+            self.assertNotIn("test-internal-id", json.dumps(restored))
             page = (extracted / "FINDINGS.html").read_text()
             self.assertIn("&lt;script&gt;", page)
             self.assertNotIn("<script>", page)
