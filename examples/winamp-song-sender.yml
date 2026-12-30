@@ -86,8 +86,14 @@ jobs:
       # Prefix for generated distribution filenames, not the internal executable name.
       # The version is appended automatically: PREFIX.VERSION.setup.exe,
       # PREFIX.VERSION.zip and PREFIX.VERSION.inno-source.zip.
-      # The current reusable workflow accepts letters, digits, dots, underscores and hyphens.
+      # Spaces and parentheses are also supported.
       asset-prefix: 'Winamp.Song.Sender'
+
+      # Optional filename templates; omit to keep the default names.
+      # Available placeholders: {prefix} and {version}.
+      # installer-name-format: '{prefix}.{version}.setup.exe'
+      # archive-name-format: '{prefix}.{version}.zip'
+      # source-archive-name-format: '{prefix}.{version}.inno-source.zip'
       # Forward the publication mode selected in the Run workflow form.
       # Both modes always produce the installer and the application binaries ZIP.
       mode: ${{ inputs.mode }}

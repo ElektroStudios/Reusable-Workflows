@@ -16,9 +16,21 @@ on:
         required: true
         type: string
       asset-prefix:
-        description: Release asset filename prefix, without version.
+        description: Release asset filename prefix, without version; spaces are allowed.
         required: true
         type: string
+      installer-name-format:
+        description: Installer filename template using {prefix} and {version}.
+        type: string
+        default: '{prefix}.{version}.setup.exe'
+      archive-name-format:
+        description: Application ZIP filename template using {prefix} and {version}.
+        type: string
+        default: '{prefix}.{version}.zip'
+      source-archive-name-format:
+        description: Installer source ZIP filename template for the Actions preview only.
+        type: string
+        default: '{prefix}.{version}.inno-source.zip'
       artifact-name:
         type: string
         default: application
@@ -38,7 +50,8 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.prepare.outputs.version }}
-      asset-base: ${{ steps.prepare.outputs.base }}
+      installer-name: ${{ steps.prepare.outputs.installer-name }}
+      archive-name: ${{ steps.prepare.outputs.archive-name }}
     steps:
       - name: Check publication mode
         shell: pwsh
@@ -79,6 +92,9 @@ jobs:
           INSTALLER_ARCHIVE: ${{ inputs.installer-archive }}
           CHANGELOG_PATH: ${{ inputs.changelog-path }}
           ASSET_PREFIX: ${{ inputs.asset-prefix }}
+          INSTALLER_NAME_FORMAT: ${{ inputs.installer-name-format }}
+          ARCHIVE_NAME_FORMAT: ${{ inputs.archive-name-format }}
+          SOURCE_ARCHIVE_NAME_FORMAT: ${{ inputs.source-archive-name-format }}
           REPLACE_APP_PAYLOAD: ${{ inputs.replace-app-payload }}
         run: |
           import hashlib
@@ -231,6 +247,24 @@ jobs:
                           archive.write(path, path.relative_to(app).as_posix())
 
 
+          def validate_filename(value, label):
+              # Restrict names to safe Windows filenames and single-line workflow outputs.
+              require(len(value) <= 255 and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 ._()-]*', value)
+                      and not value.endswith((' ', '.')), f'Invalid {label}: {value!r}')
+              reserved = re.fullmatch(r'CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]', value.split('.')[0].rstrip(' '), re.I)
+              require(not reserved, f'Reserved Windows filename: {value!r}')
+
+
+          def format_filename(template, prefix, version, extension):
+              # Only the two documented literal placeholders are supported.
+              # Reject unresolved placeholders, path separators and invalid extensions.
+              name = template.replace('{prefix}', prefix).replace('{version}', version)
+              validate_filename(name, 'distribution filename')
+              require(name.lower().endswith(extension) and len(name) > len(extension),
+                      f'Expected a {extension} filename: {name!r}')
+              return name
+
+
           def main():
               workspace = Path(os.environ['GITHUB_WORKSPACE'])
               work = Path(os.environ['RUNNER_TEMP']) / 'release-work'
@@ -245,15 +279,19 @@ jobs:
               notes = changelog_section((workspace / os.environ['CHANGELOG_PATH']).read_text(encoding='utf-8-sig'), version)
               (work / 'release-notes.md').write_text(notes, encoding='utf-8')
               stem = os.environ['ASSET_PREFIX']
-              require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', stem), 'Invalid asset prefix.')
-              base = f'{stem}.{version}'
+              validate_filename(stem, 'asset prefix')
+              installer_name = format_filename(os.environ['INSTALLER_NAME_FORMAT'], stem, version, '.exe')
+              archive_name = format_filename(os.environ['ARCHIVE_NAME_FORMAT'], stem, version, '.zip')
+              source_archive_name = format_filename(os.environ['SOURCE_ARCHIVE_NAME_FORMAT'], stem, version, '.zip')
               remove_development_files(app)
               replace_app_payload = os.environ['REPLACE_APP_PAYLOAD'].lower() == 'true'
               script = prepare_archive(workspace / os.environ['INSTALLER_ARCHIVE'], source, app, version,
-                                       preparation / f'{base}.inno-source.zip', replace_app_payload)
-              write_application_zip(app, assets / f'{base}.zip')
+                                       preparation / source_archive_name, replace_app_payload)
+              write_application_zip(app, assets / archive_name)
               with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
-                  print(f'version={version}', f'script={script}', f'base={base}', sep='\n', file=output)
+                  # Share the exact resolved names with compilation and draft publication.
+                  print(f'version={version}', f'script={script}', f'installer-name={installer_name}',
+                        f'archive-name={archive_name}', sep='\n', file=output)
               print(f'Prepared version {version}.')
 
 
@@ -263,7 +301,7 @@ jobs:
         shell: pwsh
         env:
           SCRIPT_PATH: ${{ steps.prepare.outputs.script }}
-          ASSET_BASE: ${{ steps.prepare.outputs.base }}
+          INSTALLER_NAME: ${{ steps.prepare.outputs.installer-name }}
         run: |
           $ErrorActionPreference = 'Stop'
           $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
@@ -271,9 +309,11 @@ jobs:
           $work = Join-Path $env:RUNNER_TEMP 'release-work'
           $output = Join-Path $work 'assets'
           Write-Host "Compiler version: $((Get-Item -LiteralPath $iscc).VersionInfo.FileVersion)"
-          & $iscc "/O$output" "/F$env:ASSET_BASE.setup" $env:SCRIPT_PATH
+          # ISCC adds the .exe extension to the supplied output basename.
+          $installerBase = [System.IO.Path]::GetFileNameWithoutExtension($env:INSTALLER_NAME)
+          & $iscc "/O$output" "/F$installerBase" $env:SCRIPT_PATH
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed: $LASTEXITCODE" }
-          $installer = Join-Path $output "$env:ASSET_BASE.setup.exe"
+          $installer = Join-Path $output $env:INSTALLER_NAME
           if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) { throw "Missing installer: $installer" }
           $compiled = @(Get-ChildItem -LiteralPath $output -File -Filter '*.exe')
           if ($compiled.Count -ne 1) { throw 'Expected exactly one compiled installer.' }
@@ -345,7 +385,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.prepare.outputs.version }}
-          ASSET_BASE: ${{ needs.prepare.outputs.asset-base }}
+          INSTALLER_NAME: ${{ needs.prepare.outputs.installer-name }}
+          ARCHIVE_NAME: ${{ needs.prepare.outputs.archive-name }}
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = "v$env:VERSION"
@@ -363,8 +404,8 @@ jobs:
           # Never attach installer sources, checksums or release-notes.md.
           $assetDirectory = Join-Path $preview 'assets'
           $assets = @(
-              (Join-Path $assetDirectory "$env:ASSET_BASE.setup.exe")
-              (Join-Path $assetDirectory "$env:ASSET_BASE.zip")
+              (Join-Path $assetDirectory $env:INSTALLER_NAME)
+              (Join-Path $assetDirectory $env:ARCHIVE_NAME)
           )
           foreach ($asset in $assets) {
               if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) {

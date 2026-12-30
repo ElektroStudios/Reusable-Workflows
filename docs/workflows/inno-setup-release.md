@@ -26,7 +26,10 @@ Repository file paths are relative to the caller repository root; the executable
 | `installer-archive` | string | Yes | — | Path to the Inno Setup source ZIP. |
 | `changelog-path` | string | Yes | — | Path to the UTF-8 Markdown changelog. |
 | `executable` | string | Yes | — | Main executable or DLL path relative to the root of the application artifact; its Windows file version determines the release version. |
-| `asset-prefix` | string | Yes | — | Generated distribution filename prefix, without version. Currently accepts ASCII letters, digits, dots, underscores and hyphens, beginning with a letter or digit. |
+| `asset-prefix` | string | Yes | — | Distribution filename prefix, without version; spaces are allowed. |
+| `installer-name-format` | string | No | `{prefix}.{version}.setup.exe` | Installer filename template. |
+| `archive-name-format` | string | No | `{prefix}.{version}.zip` | Application ZIP filename template. |
+| `source-archive-name-format` | string | No | `{prefix}.{version}.inno-source.zip` | Updated installer source ZIP filename template (Actions preview only). |
 | `artifact-name` | string | No | `application` | Name of the intermediate artifact containing the compiled application. |
 | `mode` | string | No | `build-only` | Either `build-only` or `draft`. |
 | `replace-app-payload` | boolean | No | `false` | Discard all original files and subdirectories under `{app}` in a legacy source archive, replacing them with the caller's staged application files. The tracked ZIP is not modified. |
@@ -62,6 +65,25 @@ jobs:
       mode: build-only
 ```
 
+## Filename customization
+
+Each project can independently customize its filenames in the caller workflow. The optional format inputs accept literal text and the two placeholders `{prefix}` (the value of `asset-prefix`) and `{version}` (the detected distribution version). The version itself is not changed.
+
+For example:
+
+```yaml
+asset-prefix: 'NET Assembly Info'
+installer-name-format: '{prefix} v{version} SETUP.exe'
+archive-name-format: '{prefix} v{version} PORTABLE.zip'
+source-archive-name-format: '{prefix} v{version} INNO-SOURCE.zip'
+```
+
+With version `1.3.0`, these formats generate `NET Assembly Info v1.3.0 SETUP.exe`, `NET Assembly Info v1.3.0 PORTABLE.zip` and `NET Assembly Info v1.3.0 INNO-SOURCE.zip` locally. GitHub may normalize asset names (including spaces) when attaching them to a release. To retain the exact historical dotted names, use dots literally in the prefix and formats.
+
+Names must begin with an ASCII letter or digit and may contain ASCII letters, digits, spaces, dots, underscores, hyphens and parentheses. Names cannot contain directory separators, unresolved placeholders, reserved Windows device names, trailing spaces or dots, or exceed 255 characters. The installer must end in `.exe`; both archives must end in `.zip`. Invalid names stop preparation before compilation.
+
+Omitting the format inputs preserves the existing default naming convention. The source archive format never controls a public release attachment. Only the resolved installer and application ZIP names are used for draft publication.
+
 ## Execution modes
 
 | Mode | Behavior |
@@ -82,6 +104,8 @@ Using the example caller, open **Actions → Publish Release → Run workflow** 
 7. In draft mode only, create a draft release containing exactly two uploaded assets: the installer and the application ZIP. Use the version-specific notes as the release description. Installer sources and checksums remain in the Actions preview only.
 
 ## Generated files
+
+The paths below use the default filename formats. Custom formats change the filenames, not their purpose or whether they are attached to a release.
 
 | Path inside the preview artifact | Purpose | Attached to draft release |
 | --- | --- | --- |
