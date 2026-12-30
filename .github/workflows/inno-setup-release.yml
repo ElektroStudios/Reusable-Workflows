@@ -575,9 +575,11 @@ jobs:
           notes_path = Path(os.environ['RUNNER_TEMP']) / 'release-work' / 'release-notes.md'
           notes = notes_path.read_text(encoding='utf-8').rstrip()
           notice = (
-              '> **Antivirus notice:** VirusTotal reports are shared for transparency whenever available. '
-              'If any antivirus detections are reported, they are false positives. '
-              'If you are unsure, simply do not download or run the file.'
+              '> VirusTotal reports are shared for transparency whenever available.\n'
+              '>\n'
+              '> If any antivirus detections are reported, they are false positives.\n'
+              '>\n'
+              '> If you are unsure, simply do not download or run the file(s).'
           )
           notes_path.write_text(f'{notes}\n\n{notice}\n', encoding='utf-8')
 
