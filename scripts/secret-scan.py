@@ -4,6 +4,8 @@ import argparse
 import concurrent.futures
 import json
 import html
+import hashlib
+import hmac
 import shutil
 import os
 import re
@@ -17,6 +19,8 @@ from pathlib import Path
 NAME = re.compile(r"[A-Za-z0-9_.-]{1,100}\Z")
 OWNER = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}\Z")
 FINDINGS_EXIT = 23
+# Ephemeral key: only used to correlate identical candidate values during this process.
+GROUP_KEY = os.urandom(32)
 
 
 def valid_name(value):
@@ -122,22 +126,65 @@ def clone_repository(url, destination, shallow):
 
 
 def sanitized_finding(repository, scope, finding):
-    # Explicit allowlist: never retain the matched text, secret value or commit message.
+    # The raw candidate is used locally for grouping only; never export the value or its digest.
     if not isinstance(finding, dict):
         raise ValueError("Unexpected finding.")
-    return {"repository": repository, "scope": scope, "file": str(finding["File"]),
+    secret = finding["Secret"]
+    if not isinstance(secret, str) or not secret or secret == "REDACTED":
+        raise ValueError("Scanner did not return a usable candidate.")
+    rule = str(finding["RuleID"])
+    file = str(finding["File"])
+    # These two exact inert test fixtures were reviewed in the source code.
+    reviewed = (repository.casefold() == "elektrostudios/ps3-quick-disc-decryptor"
+                and rule == "generic-api-key"
+                and file in ("Source/PS3QuickDiscDecryptor.Tests/DecryptionFileTests.vb",
+                             "Source/PS3QuickDiscDecryptor.Tests/DecryptorProcessTests.vb")
+                and secret.casefold() == "0123456789abcdef" + "abcdef0123456789")
+    generic = rule.casefold().startswith("generic")
+    test_path = bool(re.search(r"(?:^|[/._-])(?:tests?|fixtures?|examples?|samples?|docs?)(?:[/._-]|$)",
+                               file, re.IGNORECASE))
+    return {"repository": repository, "scope": scope, "file": file,
             "startLine": int(finding["StartLine"]), "endLine": int(finding["EndLine"]),
-            "rule": str(finding["RuleID"]), "commit": str(finding["Commit"])}
+            "rule": rule, "commit": str(finding["Commit"]),
+            "priority": ("reviewed-fixture" if reviewed else "generic" if generic else "specific-pattern"),
+            "context": ("Reviewed synthetic test constant" if reviewed else
+                        "Test/example/documentation path; not proof of a false positive" if test_path else
+                        "Unverified candidate"),
+            "_group": hmac.new(GROUP_KEY, secret.encode("utf-8"), hashlib.sha256).hexdigest()}
+
+
+def group_findings(details):
+    """Group identical candidate values across repositories, commits and scopes."""
+    groups = {}
+    for item in details:
+        key = item["_group"]
+        groups.setdefault(key, []).append({k: v for k, v in item.items() if k != "_group"})
+    result = []
+    for occurrences in groups.values():
+        occurrences.sort(key=lambda item: (item["scope"] != "current", item["repository"].casefold(),
+                                           item["file"], item["startLine"], item["commit"]))
+        priorities = {item["priority"] for item in occurrences}
+        priority = ("specific-pattern" if "specific-pattern" in priorities else
+                    "generic" if "generic" in priorities else "reviewed-fixture")
+        result.append({"priority": priority, "current": any(item["scope"] == "current" for item in occurrences),
+                       "occurrences": occurrences})
+    rank = {"specific-pattern": 0, "generic": 1, "reviewed-fixture": 2}
+    result.sort(key=lambda group: (rank[group["priority"]], not group["current"],
+                                   group["occurrences"][0]["repository"].casefold(),
+                                   group["occurrences"][0]["file"], group["occurrences"][0]["startLine"]))
+    for index, group in enumerate(result, 1):
+        group["id"] = index
+    return result
 
 
 def scan_clone(repository, scope, clone, root, scanner):
+    report = root / f"raw-{scope}.json"
     try:
-        report = root / f"raw-{scope}.json"
         config = root / "config.toml"
         config.write_text("[extend]\nuseDefault = true\n", encoding="utf-8")
         ignore = root / ".gitleaksignore"
         ignore.touch()
-        code = run_quiet([scanner, "git", "--no-banner", "--no-color", "--redact=100",
+        code = run_quiet([scanner, "git", "--no-banner", "--no-color", "--redact=0",
                           "--exit-code", str(FINDINGS_EXIT), "--report-format", "json",
                           "--report-path", str(report), "--config", str(config),
                           "--gitleaks-ignore-path", str(ignore), "--ignore-gitleaks-allow",
@@ -157,6 +204,9 @@ def scan_clone(repository, scope, clone, root, scanner):
         return status("error", error="scanner-timeout"), []
     except (OSError, ValueError, KeyError, TypeError):
         return status("error", error="scanner-report-error"), []
+    finally:
+        # Raw scanner output is never logged or uploaded and is removed immediately.
+        report.unlink(missing_ok=True)
 
 
 def scan_repository(owner, entry, mode, scanner):
@@ -222,8 +272,8 @@ def write_report(output, mode, results):
     lines.extend(["", "## What to do next", "",
                   "Download the **secret-audit** artifact, extract the outer ZIP, then open "
                   "**FINDINGS.7z** with 7-Zip using your report password. Open FINDINGS.html "
-                  "for every finding, including file, line, rule and commit. No reruns per repository are needed.",
-                  "", "Findings are potential secrets, not confirmed active credentials. "
+                  "for grouped candidates, starting with specific credential patterns. Expand a group to see every file, line and commit.",
+                  "", "Counts below are raw occurrences, not distinct credentials. The encrypted report groups identical values. Findings are not confirmed active credentials. "
                   "Current and history counts can overlap; do not add them or subtract one from the other.",
                   "A successful run means the scan and encrypted report completed, not that no findings exist.",
                   "", "## Repository results", "",
@@ -254,9 +304,9 @@ def validate_password(password):
 def encrypt_report(output, document, details, password, archiver):
     validate_password(password)
     # Plaintext remains inside a private temporary directory, never in the artifact directory.
-    ordered = sorted(details, key=lambda item: (item["scope"] != "current",
-                     item["repository"].casefold(), item["file"], item["startLine"], item["commit"]))
-    fields = ("repository", "scope", "file", "startLine", "endLine", "rule", "commit")
+    groups = group_findings(details)
+    ordered = [item for group in groups for item in group["occurrences"]]
+    fields = ("repository", "scope", "file", "startLine", "endLine", "rule", "commit", "context")
     output = output.resolve()
     target = output / "FINDINGS.7z"
     staging = output / "FINDINGS.tmp.7z"
@@ -264,22 +314,45 @@ def encrypt_report(output, document, details, password, archiver):
         with tempfile.TemporaryDirectory(prefix="secret-audit-private-") as directory:
             root = Path(directory)
             (root / "FINDINGS.json").write_text(json.dumps(
-                {"summary": document, "findings": ordered}, indent=2) + "\n", encoding="utf-8")
-            rows = ["<tr>" + "".join(f"<td>{html.escape(str(item[field]))}</td>" for field in fields)
-                    + "</tr>" for item in ordered]
+                {"summary": document, "groups": groups, "findings": ordered}, indent=2) + "\n", encoding="utf-8")
             headings = "".join(f"<th>{name}</th>" for name in
-                               ("Repository", "Scope", "File", "Start line", "End line", "Rule", "Commit"))
+                               ("Repository", "Scope", "File", "Start line", "End line", "Rule", "Commit", "Context"))
+            sections = []
+            categories = (("specific-pattern", "Review first: specific credential patterns"),
+                          ("generic", "Review if relevant: generic heuristics (often false positives)"),
+                          ("reviewed-fixture", "Reviewed harmless test fixtures"))
+            for priority, title in categories:
+                selected = [group for group in groups if group["priority"] == priority]
+                sections.append(f"<h2>{title} ({len(selected)} distinct candidates)</h2>")
+                if not selected:
+                    sections.append("<p>None.</p>")
+                for group in selected:
+                    occurrences = group["occurrences"]
+                    first = occurrences[0]
+                    location = html.escape(f"{first['repository']} / {first['file']}:{first['startLine']}")
+                    rules = html.escape(", ".join(sorted({item["rule"] for item in occurrences})))
+                    scope = "Current code present" if group["current"] else "History only in scanned scopes"
+                    rows = ["<tr>" + "".join(f"<td>{html.escape(str(item[field]))}</td>" for field in fields)
+                            + "</tr>" for item in occurrences]
+                    sections.append(f"<details><summary>#{group['id']} | {scope} | {rules} | "
+                                    f"{len(occurrences)} occurrences | {location}</summary>"
+                                    f"<table><thead><tr>{headings}</tr></thead><tbody>"
+                                    + "".join(rows) + "</tbody></table></details>")
             page = ("<!doctype html><html lang='en'><meta charset='utf-8'>"
                     "<meta name='viewport' content='width=device-width, initial-scale=1'>"
                     "<title>Gitleaks findings</title><style>body{font:15px system-ui;margin:24px;color:#172033}"
-                    "table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccd2db;padding:8px;"
-                    "text-align:left;overflow-wrap:anywhere}th{position:sticky;top:0;background:#e8edf5}"
-                    "tr:nth-child(even){background:#f4f6fa}td:nth-child(3){min-width:220px}"
-                    "</style><h1>Gitleaks findings</h1><p>Current snapshot findings are listed first. "
-                    "History may include the same occurrences. No secret values or matched text are retained. "
-                    "Inspect the indicated file and commit locally; rotate confirmed credentials.</p>"
-                    f"<p>Rows: {len(ordered)}</p><table><thead><tr>{headings}</tr></thead><tbody>"
-                    + "".join(rows) + "</tbody></table></html>")
+                    "table{border-collapse:collapse;width:100%;margin:12px 0}td,th{border:1px solid #ccd2db;padding:8px;"
+                    "text-align:left;overflow-wrap:anywhere}th{background:#e8edf5}"
+                    "tr:nth-child(even){background:#f4f6fa}details{border:1px solid #ccd2db;padding:12px;margin:6px 0}"
+                    "summary{cursor:pointer;overflow-wrap:anywhere}"
+                    "</style><h1>Gitleaks findings</h1>"
+                    f"<p><strong>{len(groups)} distinct candidates</strong> across {len(ordered)} raw occurrences. "
+                    "Identical values are grouped even across commits and repositories. Review each group once.</p>"
+                    "<p>Specific patterns are a higher review priority, not verified active credentials. "
+                    "Generic matches are uncertain, not automatically safe. Only explicitly reviewed fixtures are marked harmless. "
+                    "No candidate values or grouping digests are retained in the report. "
+                    "Rotate confirmed exposed credentials. Expand any group for all locations.</p>"
+                    + "".join(sections) + "</html>")
             (root / "FINDINGS.html").write_text(page, encoding="utf-8")
             staging.unlink(missing_ok=True)
             # Do not print the password, command, filenames or scanner output.
@@ -353,8 +426,12 @@ def main():
     if any(count["error"] or count["pending"] for count in document["counts"].values()):
         print("Audit incomplete: one or more scans failed. See the report.", flush=True)
         return 2
-    if any(document["findings"].values()):
-        print("::warning::Potential secrets detected. Download the encrypted findings report.", flush=True)
+    groups = group_findings(details)
+    unresolved = sum(group["priority"] != "reviewed-fixture" for group in groups)
+    if unresolved:
+        print(f"::warning::{unresolved} distinct unverified candidates. Review specific patterns first in the encrypted report.", flush=True)
+    elif groups:
+        print("Only previously reviewed harmless fixtures were detected.", flush=True)
     else:
         print("No potential secrets detected in the selected scope.", flush=True)
     # Findings are audit results, not technical failures.

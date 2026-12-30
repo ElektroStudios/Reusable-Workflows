@@ -28,9 +28,9 @@ The scheduled run uses the defaults. The GitHub REST API is paginated, so new re
 1. Open the completed workflow run's **Summary** page. Separate totals for current and historical findings, scan errors and pending scans are shown first. Repositories requiring attention are listed before clean repositories, with fork and archive labels.
 2. Under **Artifacts**, download **secret-audit** and extract the outer ZIP.
 3. Open and extract **FINDINGS.7z** using [7-Zip](https://www.7-zip.org/) and the password saved in the repository secret.
-4. Open **FINDINGS.html** in a browser. All selected repositories are included in one report; findings from the current snapshot appear first. Each row contains repository, scope, file, start/end line, detection rule and commit. **FINDINGS.json** provides the same information for programmatic analysis.
+4. Open **FINDINGS.html** in a browser. All selected repositories are included in one report. Identical candidate values are grouped across repositories, commits and scan scopes. Review specific credential patterns first, then generic heuristic matches. Explicitly reviewed synthetic fixtures are separated. Expand a group to see each repository, scope, file, start/end line, detection rule and commit. A test path alone is not a reason to suppress a finding. **FINDINGS.json** provides the same information for programmatic analysis.
 
-The unencrypted SUMMARY.json and SUMMARY.md contain aggregate counts only. Findings from current and history can overlap; do not subtract or add their counts to infer unique or historical-only secrets. Review the current snapshot first, then inspect history for potentially exposed old credentials. Rotate or revoke confirmed secrets; do not assume findings are authentic or active.
+The unencrypted SUMMARY.json and SUMMARY.md contain aggregate occurrence counts only; these are not counts of distinct candidates. No grouping digest is exported. Findings from current and history can overlap; do not subtract or add their counts to infer unique or historical-only secrets. Review the current snapshot first, then inspect history for potentially exposed old credentials. Rotate or revoke confirmed secrets; do not assume findings are authentic or active.
 
 | Scan status | Meaning |
 | --- | --- |
@@ -50,7 +50,7 @@ The scanner creates temporary bare clones (no checkout, hooks, application execu
 
 The discovery token and report password are not inherited by scanner or Git subprocesses. The audit never writes to the scanned repositories, verifies credentials against external services, or revokes secrets.
 
-The detailed report explicitly retains only location metadata, not secret values, matched text or commit messages. Location metadata is sensitive, so it is written to a temporary directory, encrypted in a 7-Zip AES-256 archive with encrypted headers, and verified before the archive is uploaded. Raw reports and unencrypted detailed reports are not uploaded or logged. A weak password can undermine encryption; use a random password and keep it private.
+The detailed report retains location metadata and review priority, not secret values, matched text or commit messages. Raw scanner JSON exists briefly only in a private temporary directory; it is read locally to group identical candidate values using an ephemeral keyed HMAC, then deleted immediately. The HMAC key and digests are never exported. No candidate is sent to any external verification service. Specific rule matches are prioritized but not verified active; generic matches remain uncertain. Location metadata is sensitive, so it is written to a temporary directory, encrypted in a 7-Zip AES-256 archive with encrypted headers, and verified before the archive is uploaded. Raw reports and unencrypted detailed reports are not uploaded or logged. A weak password can undermine encryption; use a random password and keep it private.
 
 ## Limitations
 
