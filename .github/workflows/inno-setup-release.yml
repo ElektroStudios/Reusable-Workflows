@@ -530,8 +530,8 @@ jobs:
           import os
           from pathlib import Path
 
-          # Use a conservative decimal interpretation of the documented 650 MB limit.
-          max_bytes = 650_000_000
+          # VirusTotal vt-go defines 650 MiB (650 * 1024 * 1024); leave one byte of margin.
+          max_bytes = 681_574_399
           assets = Path(os.environ['RUNNER_TEMP']) / 'release-work' / 'assets'
           with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as output:
               for kind in ('installer', 'archive'):
@@ -544,7 +544,7 @@ jobs:
                   print(f'{kind}_allowed={str(allowed).lower()}', file=output)
                   print(f'{kind}_bytes={size}', file=output)
                   if not allowed:
-                      print(f'::warning::VirusTotal upload skipped for {name}: {size} bytes exceeds the 650 MB upload limit.')
+                      print(f'::warning::VirusTotal upload skipped for {name}: {size} bytes exceeds the conservative upload limit of {max_bytes:,} bytes (one byte below 650 MiB).')
       - name: Scan installer with VirusTotal
         id: vt_installer
         if: steps.vt_size.outputs.installer_allowed == 'true'
@@ -637,7 +637,7 @@ jobs:
                       lines.extend(f'| **{name}** | 🔗 [View report](<{url}>) |' for name, url in reports)
                   else:
                       if oversized:
-                          lines.append("*VirusTotal reports are unavailable for the following files because they exceed VirusTotal's maximum upload size of 650 MB per file.*")
+                          lines.append("*VirusTotal reports are unavailable for the following files because they exceed this workflow's conservative upload limit of 681,574,399 bytes per file (one byte below VirusTotal's 650 MiB limit).*")
                           lines.append('')
                           lines.extend(f'- **{name}** ({size:,} bytes)' for name, size in oversized)
                       if failed:
