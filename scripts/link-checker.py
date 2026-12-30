@@ -17,7 +17,7 @@ import threading
 import time
 import urllib.parse as urlparse
 import urllib.request
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -195,7 +195,9 @@ def request_once(url):
     port = 443 if p.scheme == "https" else 80
     with GATES_LOCK:
         gate = GATES[p.hostname]
-    with gate.slots:
+    if not gate.slots.acquire(timeout=15):
+        raise OSError("Host concurrency limit wait expired.")
+    try:
         if not gate.wait():
             return 429, None
         addresses = public_addresses(p.hostname, port)
@@ -224,6 +226,8 @@ def request_once(url):
             except (OSError, http.client.HTTPException) as exc:
                 last_error = exc
         raise last_error or OSError("Connection failed.")
+    finally:
+        gate.slots.release()
 
 
 def follow(url, request=request_once):
@@ -282,6 +286,8 @@ def collect(owner, entry, scope):
     row = {"repository": repo, "fork": entry["fork"], "archived": entry["archived"],
            "documents": 0, "skippedDocuments": 0, "error": None, "commit": None}
     links = set()
+    print(f"Collecting: {repo}", flush=True)
+    last_update = time.monotonic()
     try:
         with tempfile.TemporaryDirectory(prefix="link-audit-") as directory:
             git(directory, "clone", "--bare", "--depth=1", "--single-branch", "--no-tags",
@@ -316,11 +322,101 @@ def collect(owner, entry, scope):
                         else:
                             links.add((normalized, path, line))
                     row["documents"] += 1
+                    if time.monotonic() - last_update >= 10:
+                        print(f"Collecting: {repo} | {row['documents']} documents, {len(links)} link locations so far", flush=True)
+                        last_update = time.monotonic()
                 except (UnicodeError, ValueError, RecursionError, subprocess.SubprocessError):
                     row["skippedDocuments"] += 1
     except (OSError, subprocess.SubprocessError, ValueError):
         row["error"] = "Repository clone or Git tree could not be read"
     return row, links
+
+
+def collect_repositories(owner, entries, scope, heartbeat=10):
+    rows, locations = [], {}
+    started = time.monotonic()
+    print(f"Phase 1/2: collecting Markdown from {len(entries)} repositories; scope: {scope}.", flush=True)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        pending = {executor.submit(collect, owner, entry, scope): entry["name"] for entry in entries}
+        while pending:
+            done, _ = concurrent.futures.wait(pending, timeout=heartbeat,
+                                              return_when=concurrent.futures.FIRST_COMPLETED)
+            for future in done:
+                pending.pop(future)
+                row, links = future.result()
+                rows.append(row)
+                locations[row["repository"]] = links
+                print(f"Collected [{len(rows)}/{len(entries)}]: {row['repository']} | "
+                      f"{row['documents']} documents | {len(links)} link locations"
+                      + (" | INCOMPLETE" if row["error"] or row["skippedDocuments"] else ""), flush=True)
+            if not done:
+                print(f"Collection progress: {len(rows)}/{len(entries)} repositories | "
+                      f"{int(time.monotonic() - started)}s elapsed | collecting remaining repositories", flush=True)
+    return sorted(rows, key=lambda row: row["repository"].casefold()), locations
+
+
+def check_urls(urls, checker=check_url, workers=24, per_host=2, budget=3600, heartbeat=10, emit=None):
+    """Schedule different hosts fairly, keep requests bounded, and report real progress."""
+    if workers < 1 or per_host < 1 or heartbeat <= 0 or budget < 0:
+        raise ValueError("Invalid link-check scheduler limits.")
+    if emit is None:
+        emit = lambda message: print(message, flush=True)
+    queues = defaultdict(deque)
+    for url in dict.fromkeys(urls):
+        queues[urlparse.urlsplit(url).hostname].append(url)
+    hosts = deque(queues)
+    total = sum(map(len, queues.values()))
+    results, counts, active = {}, Counter(), Counter()
+    started = time.monotonic()
+    deadline = started + budget
+    last_log = started
+    last_count = 0
+    pending = {}
+    emit(f"Phase 2/2: checking {total} unique URLs across {len(hosts)} hosts.")
+    def progress():
+        elapsed = max(0, int(time.monotonic() - started))
+        percentage = 100 if not total else len(results) * 100 / total
+        emit(f"Link check: {len(results)}/{total} ({percentage:.1f}%) | "
+             f"reachable: {counts['ok']} | broken: {counts['broken']} | "
+             f"unverified: {counts['unverified']} | skipped: {counts['skipped']} | "
+             f"active: {len(pending)} | remaining: {total - len(results)} | elapsed: {elapsed}s")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        while hosts or pending:
+            # At most two outstanding checks per initial host, distributed round-robin.
+            # The existing request gate also limits redirected destinations.
+            if time.monotonic() < deadline:
+                for _ in range(len(hosts)):
+                    if len(pending) >= workers:
+                        break
+                    host = hosts.popleft()
+                    if active[host] < per_host:
+                        url = queues[host].popleft()
+                        pending[executor.submit(checker, url)] = (host, url)
+                        active[host] += 1
+                    if queues[host]:
+                        hosts.append(host)
+            if not pending:
+                if not hosts or time.monotonic() >= deadline:
+                    break
+                continue
+            done, _ = concurrent.futures.wait(pending, timeout=heartbeat,
+                                              return_when=concurrent.futures.FIRST_COMPLETED)
+            for future in done:
+                host, url = pending.pop(future)
+                active[host] -= 1
+                outcome = future.result()
+                results[url] = outcome
+                counts[outcome[0]] += 1
+            now = time.monotonic()
+            if now - last_log >= heartbeat or len(results) - last_count >= 100:
+                progress()
+                last_log, last_count = now, len(results)
+            if time.monotonic() >= deadline and hosts:
+                hosts.clear()
+                emit("Link-check time budget reached. Unstarted URLs will be reported as not checked; finishing active requests.")
+    progress()
+    return results
 
 
 def safe_display(url):
@@ -342,8 +438,10 @@ def build_report(rows, locations, results):
         row["counts"] = {key: counts[key] for key in ("ok", "broken", "unverified", "skipped")}
         summary.update(counts)
     issues.sort(key=lambda x: (x["repository"].casefold(), x["file"], x["line"], x["url"]))
-    return {"schemaVersion": 1, "repositories": rows, "totals": dict(summary),
-            "uniqueUrlsChecked": len(results), "issues": issues}
+    discovered = {url for links in locations.values() for url, _, _ in links if url}
+    return {"schemaVersion": 2, "repositories": rows, "totals": dict(summary),
+            "uniqueUrlsDiscovered": len(discovered), "uniqueUrlsChecked": len(results),
+            "uniqueUrlsNotChecked": len(discovered.difference(results)), "issues": issues}
 
 
 def render_report(output, document):
@@ -360,7 +458,8 @@ def render_report(output, document):
              f"- Repositories selected: **{len(rows)}**",
              f"- Repositories with repeated HTTP 404/410: **{len(affected)}**",
              f"- Broken link locations: **{totals.get('broken', 0)}**",
-             f"- Unique URLs checked: **{document['uniqueUrlsChecked']}**",
+             f"- Unique URLs checked: **{document['uniqueUrlsChecked']} / {document['uniqueUrlsDiscovered']}**",
+             f"- Unique URLs not checked (time budget reached): **{document['uniqueUrlsNotChecked']}**",
              f"- Unverified link locations (blocked, limited or transient): **{totals.get('unverified', 0)}**",
              f"- Repositories with incomplete document scans: **{len(incomplete)}**", "",
              "Download the report above and open REPORT.html. Only repeated 404/410 responses appear as broken links.",
@@ -399,31 +498,16 @@ def main():
         return 2
     finally:
         del token
-    rows, locations = [], {}
-    print(f"Selected {len(entries)} public repositories; scope: {args.scope}.", flush=True)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
-        for row, links in executor.map(lambda entry: collect(args.owner, entry, args.scope), entries):
-            rows.append(row)
-            locations[row["repository"]] = links
-            print(f"Collected: {row['repository']} | {row['documents']} Markdown documents", flush=True)
+    rows, locations = collect_repositories(args.owner, entries, args.scope)
     # Deduplicate across every repository before making external requests.
     urls = sorted({url for links in locations.values() for url, _, _ in links if url})
-    results = {}
-    deadline = time.monotonic() + 60 * 60
-    def bounded_check(url):
-        if time.monotonic() >= deadline:
-            return "unverified", "Global link-check time budget reached"
-        return check_url(url)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as executor:
-        futures = {executor.submit(bounded_check, url): url for url in urls}
-        for future in concurrent.futures.as_completed(futures):
-            results[futures[future]] = future.result()
+    results = check_urls(urls)
     document = build_report(rows, locations, results)
     document["scope"] = args.scope
     render_report(args.output, document)
     print(f"Report: {len(document['issues'])} broken link locations. See the run summary.", flush=True)
-    if any(row["error"] or row["skippedDocuments"] for row in rows):
-        print("::warning::Some repository documents could not be scanned; see the report.", flush=True)
+    if document["uniqueUrlsNotChecked"] or any(row["error"] or row["skippedDocuments"] for row in rows):
+        print("::warning::Some documents or URLs could not be checked; see the incomplete report.", flush=True)
         return 2
     if document["issues"]:
         print("::warning::Repeated missing-link responses detected; see the report.", flush=True)
