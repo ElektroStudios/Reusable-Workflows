@@ -58,6 +58,10 @@ on:
         description: build-only or draft.
         type: string
         default: build-only
+    secrets:
+      VT_API_KEY:
+        description: VirusTotal API key for public distribution scans; omit to skip scanning.
+        required: false
 
 jobs:
   prepare:
@@ -495,6 +499,66 @@ jobs:
           }
           Copy-Item -LiteralPath $documents[0].FullName -Destination (Join-Path $metadata 'SBOM.spdx.json')
           'Generated SPDX SBOM (distribution files and detected source dependencies).' >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Check VirusTotal configuration
+        id: vt_config
+        shell: pwsh
+        env:
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:VT_API_KEY)) {
+              'enabled=false' >> $env:GITHUB_OUTPUT
+              Write-Warning 'VirusTotal scan skipped: VT_API_KEY was not supplied by the calling workflow.'
+          } else {
+              'enabled=true' >> $env:GITHUB_OUTPUT
+          }
+      - name: Scan distribution files with VirusTotal
+        id: virustotal
+        if: steps.vt_config.outputs.enabled == 'true'
+        timeout-minutes: 15
+        uses: crazy-max/ghaction-virustotal@e338d7743af4267f083fbdbe7e7989b67479629b
+        with:
+          vt_api_key: ${{ secrets.VT_API_KEY }}
+          request_rate: 4
+          reuse_existing_report: true
+          update_release_body: false
+          summary: false
+          files: |
+            ${{ runner.temp }}/release-work/assets/*.exe
+            ${{ runner.temp }}/release-work/assets/*.zip
+      - name: Append VirusTotal reports to release notes
+        if: steps.vt_config.outputs.enabled == 'true'
+        shell: python
+        env:
+          VT_ANALYSIS: ${{ steps.virustotal.outputs.analysis }}
+          INSTALLER_NAME: ${{ steps.prepare.outputs.installer-name }}
+          ARCHIVE_NAME: ${{ steps.prepare.outputs.archive-name }}
+        run: |
+          import os
+          from pathlib import Path, PureWindowsPath
+          from urllib.parse import urlsplit
+
+          names = (os.environ['INSTALLER_NAME'], os.environ['ARCHIVE_NAME'])
+          reports = {}
+          for entry in os.environ['VT_ANALYSIS'].split(','):
+              path, separator, url = entry.partition('=')
+              name = PureWindowsPath(path).name
+              parsed = urlsplit(url)
+              if not separator or name not in names or name in reports:
+                  raise ValueError(f'Unexpected VirusTotal report entry for {name!r}.')
+              if (parsed.scheme != 'https' or parsed.netloc != 'www.virustotal.com'
+                      or not parsed.path.startswith(('/gui/file/', '/gui/file-analysis/'))
+                      or any(c in url for c in (' ', '\r', '\n', '<', '>', '(', ')'))):
+                  raise ValueError(f'Invalid VirusTotal report URL for {name!r}.')
+              reports[name] = url
+          if set(reports) != set(names):
+              raise ValueError('Expected VirusTotal reports for both distribution files.')
+          notes_path = Path(os.environ['RUNNER_TEMP']) / 'release-work' / 'release-notes.md'
+          notes = notes_path.read_text(encoding='utf-8').rstrip()
+          # Use angle-bracket destinations to preserve URLs in Markdown.
+          links = '\n'.join(f'- [{name}](<{reports[name]}>)' for name in names)
+          notes_path.write_text(f'{notes}\n\n## VirusTotal reports\n\n{links}\n', encoding='utf-8')
 
       - name: Generate checksums and summary
         shell: pwsh
