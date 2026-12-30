@@ -67,15 +67,59 @@ https://site.org/fenced
         self.assertEqual(SCAN.follow("https://site.org/", request)[0], "skipped")
         self.assertEqual(len(calls), 1)
 
-    def test_only_repeated_missing_responses_are_broken(self):
+    def test_http_404_is_uncertain_and_repeated_410_is_gone(self):
         for first, second, expected in [
-            (("missing", "404"), ("missing", "410"), "broken"),
+            (("missing", "404"), ("missing", "404"), "unverified"),
             (("missing", "404"), ("ok", "200"), "ok"),
             (("missing", "404"), ("unverified", "HTTP 403"), "unverified"),
-            (("unverified", "HTTP 429"), ("missing", "404"), "unverified")]:
+            (("unverified", "HTTP 429"), ("missing", "404"), "unverified"),
+            (("missing", "410"), ("missing", "410"), "broken"),
+            (("missing", "404"), ("missing", "410"), "unverified")]:
             with self.subTest(first=first, second=second):
                 outcomes = iter((first, second))
                 self.assertEqual(SCAN.check_url("https://site.org/", lambda _: next(outcomes), lambda _: None)[0], expected)
+
+    def test_github_standard_routes_are_verified_without_browser_requests(self):
+        entries = [{"name": "Repo", "default_branch": "main", "size": 1}]
+        rows = [{"repository": "Example/Repo", "commit": "a" * 40}]
+        verifier = SCAN.GitHubVerifier("Example", entries, rows)
+        for route in ("", "/stargazers", "/watchers", "/forks", "/zipball", "/tarball"):
+            with patch.object(SCAN, "follow") as request:
+                outcome = SCAN.check_url("https://github.com/example/Repo" + route, request,
+                                         lambda _: None, verifier)
+                self.assertEqual(outcome[0], "ok")
+                request.assert_not_called()
+        self.assertIsNone(verifier.known_route("https://github.com/Example/Repo/blob/main/missing.vb"))
+        self.assertIsNone(verifier.known_route("https://github.com/Example/Missing/watchers"))
+        self.assertIsNone(verifier.known_route("https://other.org/Example/Repo/watchers"))
+
+    def test_github_existing_file_overrides_browser_404(self):
+        verifier = SCAN.GitHubVerifier("Example", [{"name": "Repo", "default_branch": "main"}], [])
+        with patch.object(verifier, "api", return_value=(200, {"type": "file", "path": "docs/LICENSE"})):
+            result = SCAN.check_url("https://github.com/Example/Repo/blob/main/docs/LICENSE",
+                                    lambda _: ("missing", "404"), lambda _: None, verifier)
+        self.assertEqual(result[0], "ok")
+
+    def test_github_missing_immutable_path_requires_positive_parent_listing(self):
+        verifier = SCAN.GitHubVerifier("Example", [{"name": "Repo"}], [])
+        url = "https://github.com/Example/Repo/blob/" + "a" * 40 + "/docs/missing.txt"
+        with patch.object(verifier, "api", side_effect=[(404, None), (200, [{"name": "other.txt"}])]):
+            self.assertEqual(verifier.verify(url)[0], "broken")
+        with patch.object(verifier, "api", side_effect=[(404, None), (404, None)]):
+            self.assertIsNone(verifier.verify(url))
+        with patch.object(verifier, "api", side_effect=[(404, None), (200, [{"name": "missing.txt"}])]):
+            self.assertIsNone(verifier.verify(url))
+
+    def test_github_unknown_or_authenticated_pages_do_not_become_broken(self):
+        verifier = SCAN.GitHubVerifier("Example", [{"name": "Repo"}], [])
+        for url in ("https://github.com/Example/Repo/sponsors",
+                    "https://github.com/user-attachments/assets/123",
+                    "https://github.com/issues",
+                    "https://github.com/Example/NotFound"):
+            with patch.object(verifier, "api", return_value=(404, None)):
+                result = SCAN.check_url(url, lambda _: ("missing", "404"), lambda _: None, verifier)
+                self.assertEqual(result[0], "unverified")
+
 
     def test_report_lists_all_repositories_but_only_repeated_missing_links(self):
         rows = [{"repository": f"Example/R{i}", "fork": False, "archived": False,

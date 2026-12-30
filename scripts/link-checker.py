@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse as urlparse
 import urllib.request
 from collections import Counter, defaultdict, deque
@@ -52,7 +53,8 @@ def discover(owner, token):
                 continue
             if not NAME.fullmatch(item["name"]) or item["name"] in (".", ".."):
                 raise ValueError("Invalid repository name in GitHub response.")
-            result.append({"name": item["name"], "fork": item["fork"], "archived": item["archived"]})
+            result.append({"name": item["name"], "fork": item["fork"], "archived": item["archived"],
+                           "default_branch": item.get("default_branch"), "size": item.get("size", 0)})
         if len(entries) < 100:
             return sorted(result, key=lambda x: x["name"].casefold())
     raise ValueError("Repository pagination did not complete.")
@@ -280,16 +282,155 @@ def follow(url, request=request_once):
     return "unverified", "Too many redirects"
 
 
-def check_url(url, follow_request=follow, sleep=time.sleep):
+class NoApiRedirect(urllib.request.HTTPRedirectHandler):
+    """Never send the GitHub token to another URL supplied by a response."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class GitHubVerifier:
+    """Verify public GitHub resources through metadata and REST rather than browser-only routes."""
+    def __init__(self, owner, entries, rows, token=None):
+        self.public = {f"{owner}/{x['name']}".casefold(): x for x in entries}
+        self.commits = {x["repository"].casefold(): x["commit"] for x in rows if x.get("commit")}
+        self.token = token
+        self.lock = threading.Lock()
+        self.cache = {}
+        self.suspended = False
+        self.opener = urllib.request.build_opener(NoApiRedirect())
+
+    @staticmethod
+    def target(url):
+        parsed = urlparse.urlsplit(url)
+        if parsed.hostname not in ("github.com", "www.github.com"):
+            return None
+        parts = [urlparse.unquote(part) for part in parsed.path.strip("/").split("/")]
+        if len(parts) < 2 or not OWNER.fullmatch(parts[0]) or not NAME.fullmatch(parts[1]):
+            return None
+        if any(part in ("", ".", "..") or "/" in part or "\\" in part for part in parts):
+            return None
+        return "/".join(parts[:2]), parts[2:]
+
+    def known_route(self, url):
+        target = self.target(url)
+        if not target:
+            return None
+        repo, route = target
+        key = repo.casefold()
+        if key not in self.public:
+            return None
+        if not route or route in (["stargazers"], ["watchers"], ["forks"]):
+            return "ok", "Public repository and standard GitHub route verified by discovery metadata"
+        if route in (["zipball"], ["tarball"]) and key in self.commits:
+            return "ok", "Public repository archive target verified by its scanned Git commit"
+        return None
+
+    def api(self, path, query=None):
+        # Paths are constructed from validated route components, never arbitrary URLs.
+        key = path + ("?" + urlparse.urlencode(query) if query else "")
+        with self.lock:
+            if key in self.cache:
+                return self.cache[key]
+            if self.suspended:
+                return None, None
+            headers = {"Accept": "application/vnd.github+json",
+                       "User-Agent": "Repository-Link-Checker",
+                       "X-GitHub-Api-Version": "2022-11-28"}
+            if self.token:
+                headers["Authorization"] = f"Bearer {self.token}"
+            request = urllib.request.Request("https://api.github.com" + key, headers=headers)
+            status, data = None, None
+            try:
+                with self.opener.open(request, timeout=15) as response:
+                    status = response.status
+                    raw = response.read(8 * 1024 * 1024 + 1)
+                    if len(raw) <= 8 * 1024 * 1024:
+                        data = json.loads(raw)
+                    if response.headers.get("X-RateLimit-Remaining") == "0":
+                        self.suspended = True
+            except urllib.error.HTTPError as error:
+                status = error.code
+                if status in (403, 429):
+                    self.suspended = True
+                error.close()
+            except (OSError, ValueError):
+                pass
+            self.cache[key] = (status, data)
+            return status, data
+
+    def verify(self, url):
+        known = self.known_route(url)
+        if known:
+            return known
+        target = self.target(url)
+        if not target:
+            return None
+        repo, route = target
+        base = "/repos/" + "/".join(urlparse.quote(part, safe="") for part in repo.split("/"))
+        metadata = self.public.get(repo.casefold())
+        if metadata is None:
+            status, data = self.api(base)
+            if status != 200 or not isinstance(data, dict) or data.get("private") is not False:
+                return None
+            metadata = data
+        if not route or route in (["stargazers"], ["watchers"], ["forks"]):
+            return "ok", "Public GitHub repository verified by REST metadata"
+        if route in (["zipball"], ["tarball"]) and metadata.get("size", 0) > 0:
+            status, data = self.api(base + "/commits/" + urlparse.quote(metadata.get("default_branch") or "HEAD", safe=""))
+            if status == 200 and isinstance(data, dict) and data.get("sha"):
+                return "ok", "Public repository default-branch commit verified by REST"
+        # Verify exact repository file/directory resources, not arbitrary UI endpoints.
+        if len(route) >= 3 and route[0] in ("blob", "tree"):
+            ref, path_parts = route[1], route[2:]
+        elif len(route) == 3 and route[:2] == ["actions", "workflows"] and route[2].endswith((".yml", ".yaml")):
+            ref, path_parts = metadata.get("default_branch"), [".github", "workflows", route[2]]
+        else:
+            return None
+        if not ref:
+            return None
+        file_path = "/".join(path_parts)
+        endpoint = base + "/contents/" + "/".join(urlparse.quote(part, safe="") for part in path_parts)
+        status, data = self.api(endpoint, {"ref": ref})
+        if status == 200:
+            if route[0] == "tree" and isinstance(data, list):
+                return "ok", "GitHub directory verified by REST contents"
+            if isinstance(data, dict) and data.get("path") == file_path and data.get("type") == "file":
+                return "ok", "GitHub file verified by REST contents"
+        # Only confirm absence for an immutable commit and a successful, complete
+        # parent listing. A 404 from an API token alone is never proof of absence.
+        if status == 404 and route[0] in ("blob", "tree") and re.fullmatch(r"[a-fA-F0-9]{40}", ref):
+            parent = base + "/contents" + ("/" + "/".join(urlparse.quote(part, safe="") for part in path_parts[:-1]) if len(path_parts) > 1 else "")
+            parent_status, siblings = self.api(parent, {"ref": ref})
+            if (parent_status == 200 and isinstance(siblings, list) and len(siblings) < 1000
+                    and all(isinstance(item, dict) and isinstance(item.get("name"), str) for item in siblings)
+                    and not any(item["name"] == path_parts[-1] for item in siblings)):
+                return "broken", "GitHub REST confirmed the path is absent from the specified immutable commit"
+        return None
+
+
+def check_url(url, follow_request=follow, sleep=time.sleep, verifier=None):
+    if verifier is not None:
+        known = verifier.known_route(url)
+        if known:
+            return known
     first = follow_request(url)
     if first[0] != "missing":
         return first
+    # GitHub frequently uses 404 for browser-only or inaccessible resources.
+    # A REST success is stronger evidence than repeating the same browser request.
+    github = urlparse.urlsplit(url).hostname in ("github.com", "www.github.com")
+    if github and verifier is not None:
+        verified = verifier.verify(url)
+        if verified:
+            return verified
     sleep(1)
     second = follow_request(url)
-    if second[0] == "missing":
-        return "broken", f"HTTP {first[1]} and {second[1]} on two requests"
     if second[0] == "ok":
         return second
+    if first[1] == "410" and second == ("missing", "410") and not github:
+        return "broken", "HTTP 410 Gone reproduced on two requests"
+    if second[0] == "missing":
+        return "unverified", f"HTTP {first[1]} and {second[1]}; absence not independently confirmed"
     return "unverified", "Missing response was not reproduced"
 
 
@@ -461,6 +602,8 @@ def safe_display(url):
 def build_report(rows, locations, results):
     issues = []
     summary = Counter()
+    uncertain_missing = {url for url, outcome in results.items()
+                         if outcome[0] == "unverified" and "absence not independently confirmed" in outcome[1]}
     for row in rows:
         counts = Counter()
         for url, path, line in locations[row["repository"]]:
@@ -479,7 +622,8 @@ def build_report(rows, locations, results):
             "uniqueUrlsDiscovered": len(discovered), "uniqueUrlsChecked": len(completed),
             "uniqueUrlsSkipped": len(skipped),
             "uniqueUrlsNotChecked": len(discovered.difference(completed, skipped)),
-            "uniqueUrlsUnscheduled": len(discovered.difference(results)), "issues": issues}
+            "uniqueUrlsUnscheduled": len(discovered.difference(results)),
+            "uniqueUrlsUnconfirmedMissing": len(uncertain_missing), "issues": issues}
 
 
 def report_exit_code(document):
@@ -505,14 +649,15 @@ def render_report(output, document):
               "Completed")
     lines = ["# Documentation link check", "", f"**Run status: {status}**", "",
              f"- Repositories selected: **{len(rows)}**",
-             f"- Repositories with repeated HTTP 404/410: **{len(affected)}**",
+             f"- Repositories with verified broken links: **{len(affected)}**",
              f"- Broken link locations: **{totals.get('broken', 0)}**",
              f"- Unique URLs checked: **{document['uniqueUrlsChecked']} / {document['uniqueUrlsDiscovered']}**",
              f"- Unique URLs not checked (host suspended or check not started): **{document['uniqueUrlsNotChecked']}**",
              f"- Unique URLs skipped by destination safety checks: **{document['uniqueUrlsSkipped']}**",
+             f"- Repeated missing responses without independent confirmation: **{document['uniqueUrlsUnconfirmedMissing']}**",
              f"- Unverified link locations (blocked, limited or transient): **{totals.get('unverified', 0)}**",
              f"- Repositories with incomplete document scans: **{len(incomplete)}**", "",
-             "Download the report above and open REPORT.html. Only repeated 404/410 responses appear as broken links.",
+             "Download the report above and open REPORT.html. Broken links require a confirmed absent GitHub path at an immutable commit or repeated HTTP 410 Gone. Ambiguous HTTP 404 responses are unverified.",
              "Unverified and skipped links are not declared broken or healthy. The HTML lists every repository.", ""]
     if affected or incomplete:
         lines.extend(["| Repository | Broken locations | Scan status |", "| --- | ---: | --- |"])
@@ -521,7 +666,7 @@ def render_report(output, document):
                 state = r["error"] or ("Some documents were skipped" if r["skippedDocuments"] else "Complete")
                 lines.append(f"| {r['repository']} | {r['counts']['broken']} | {state} |")
     else:
-        lines.append("No repeated 404/410 responses were found.")
+        lines.append("No verified broken links were found.")
     (output / "SUMMARY.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -542,13 +687,14 @@ def main():
     args = parser.parse_args()
     token = os.environ.pop("GH_TOKEN", None)
     try:
-        entries = select(discover(args.owner, token), args.repository, args.include_archived, args.include_forks)
+        discovered = discover(args.owner, token)
+        entries = select(discovered, args.repository, args.include_archived, args.include_forks)
     except (OSError, ValueError, KeyError):
         print("Repository discovery or selection failed. Verify the owner and repository name.", flush=True)
         return 2
-    finally:
-        del token
     rows, locations = collect_repositories(args.owner, entries, args.scope)
+    verifier = GitHubVerifier(args.owner, discovered, rows, token)
+    del token
     # Deduplicate across every repository before making external requests.
     urls = sorted({url for links in locations.values() for url, _, _ in links if url})
     print("Largest repositories by unique HTTP(S) URL count:", flush=True)
@@ -558,7 +704,10 @@ def main():
     print("Largest hosts by unique URL count:", flush=True)
     for host, number in Counter(urlparse.urlsplit(url).hostname for url in urls).most_common(10):
         print(f"  {host}: {number} unique URLs", flush=True)
-    results = check_urls(urls)
+    results = {url: outcome for url in urls if (outcome := verifier.known_route(url)) is not None}
+    print(f"Verified {len(results)} standard GitHub routes from public repository metadata and Git commits.", flush=True)
+    results.update(check_urls([url for url in urls if url not in results],
+                              checker=lambda url: check_url(url, verifier=verifier)))
     document = build_report(rows, locations, results)
     document["scope"] = args.scope
     render_report(args.output, document)
@@ -569,7 +718,7 @@ def main():
     if document["uniqueUrlsNotChecked"]:
         print(f"::warning::{document['uniqueUrlsNotChecked']} URLs could not be checked because of external host restrictions; see the report.", flush=True)
     if document["issues"]:
-        print("::warning::Repeated missing-link responses detected; see the report.", flush=True)
+        print("::warning::Verified broken links detected; see the report.", flush=True)
     return 0
 
 
