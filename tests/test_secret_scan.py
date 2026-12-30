@@ -122,6 +122,68 @@ class SecretScanTests(unittest.TestCase):
         self.assertEqual(SCAN.sanitized_finding("Example/Other", "history", finding)["priority"], "generic")
         self.assertEqual(SCAN.group_findings([known, SCAN.sanitized_finding("Example/Other", "history", finding)])[0]["priority"], "generic")
 
+    def test_context_classifies_sha256_manifest_but_not_other_fields(self):
+        value = "ab12" * 16
+        doc = {"skills": {"example": {"sha256": {"references/api.md": value},
+                                     "api_key": value}}}
+        lines = json.dumps(doc, indent=2).splitlines()
+        checksum_line = next(i for i, line in enumerate(lines, 1) if '"references/api.md"' in line)
+        credential_line = next(i for i, line in enumerate(lines, 1) if '"api_key"' in line)
+        finding = {"Secret": value, "RuleID": "generic-api-key",
+                   "File": "packages/autoskills/skills-registry/index.json",
+                   "StartLine": checksum_line, "EndLine": checksum_line, "Commit": "a" * 40}
+        repo = "ElektroStudios/autoskills"
+        checksum = SCAN.sanitized_finding(repo, "current", finding, (lines, doc))
+        other = SCAN.sanitized_finding(repo, "current",
+                                       dict(finding, StartLine=credential_line, EndLine=credential_line),
+                                       (lines, doc))
+        self.assertEqual(checksum["priority"], "reviewed-fixture")
+        self.assertIn("SHA-256", checksum["context"])
+        self.assertEqual(other["priority"], "generic")
+        self.assertEqual(SCAN.group_findings([checksum, other])[0]["priority"], "generic")
+        self.assertEqual(SCAN.sanitized_finding(repo, "current", finding)["priority"], "generic")
+
+    def test_context_classifies_placeholder_but_not_real_looking_header(self):
+        line = '  -H "Authorization: Bearer YOUR_SECRET_KEY" \\'
+        finding = {"Secret": "YOUR_SECRET_KEY", "RuleID": "curl-auth-header",
+                   "File": "example.md", "StartLine": 1, "EndLine": 1, "Commit": "a" * 40}
+        reviewed = SCAN.sanitized_finding("Example/Repo", "current", finding, ([line], None))
+        candidate = "example-random-credential-123"
+        unreviewed = SCAN.sanitized_finding("Example/Repo", "current", dict(finding, Secret=candidate),
+                                            ([line.replace("YOUR_SECRET_KEY", candidate)], None))
+        self.assertEqual(reviewed["priority"], "reviewed-fixture")
+        self.assertEqual(unreviewed["priority"], "specific-pattern")
+
+    def test_missing_secret_keeps_independent_unverified_findings(self):
+        finding = {"RuleID": "generic-api-key", "File": "config.txt",
+                   "StartLine": 1, "EndLine": 1, "Commit": "a" * 40}
+        first = SCAN.sanitized_finding("Example/Repo", "history", finding)
+        second = SCAN.sanitized_finding("Example/Repo", "history", dict(finding, StartLine=2, EndLine=2))
+        self.assertEqual(first["priority"], "generic")
+        self.assertIn("omitted", first["context"])
+        self.assertEqual(len(SCAN.group_findings([first, second])), 2)
+
+    def test_dashboard_embeds_all_repositories_and_paginates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            results = [SCAN.new_result("Example", dict(ENTRY, name=f"Repo-{i:03d}"), "both")
+                       for i in range(110)]
+            results[0]["scans"]["current"] = SCAN.status("clean", 0)
+            results[-1]["scans"]["history"] = SCAN.status("error", error="scanner-failed")
+            document = SCAN.write_report(Path(directory), "both", results, [])
+            page = SCAN.render_html_report(document, [])
+            embedded = page.split('<script type="application/json" id="audit-data">', 1)[1].split("</script>", 1)[0]
+            report = json.loads(embedded)
+            self.assertEqual(len(report["summary"]["results"]), 110)
+            self.assertEqual(report["summary"]["results"][0]["scans"]["current"]["status"], "clean")
+            self.assertEqual(report["summary"]["results"][-1]["scans"]["history"]["status"], "error")
+            self.assertIn('id="repoSearch"', page)
+            self.assertIn('id="findingPager"', page)
+            self.assertIn('id="priority"', page)
+            if shutil.which("node"):
+                script = page.split("<script>", 1)[1].split("</script>", 1)[0]
+                subprocess.run(["node", "--check"], input=script, text=True, check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
     def test_scanner_errors_are_not_reported_as_clean(self):
         with patch.object(SCAN, "run_quiet", side_effect=[0, 0, 2]):
             result, details = SCAN.scan_repository("Example", ENTRY, "history", "/fake/scanner")
@@ -237,8 +299,10 @@ class SecretScanTests(unittest.TestCase):
             self.assertEqual(restored["findings"], [{k: v for k, v in details[0].items() if k != "_group"}])
             self.assertNotIn("test-internal-id", json.dumps(restored))
             page = (extracted / "FINDINGS.html").read_text()
-            self.assertIn("&lt;script&gt;", page)
-            self.assertNotIn("<script>", page)
+            embedded = page.split('<script type="application/json" id="audit-data">', 1)[1].split("</script>", 1)[0]
+            self.assertEqual(json.loads(embedded)["groups"][0]["occurrences"][0]["file"], "<script>alert(1)</script>")
+            self.assertNotIn("<script>alert(1)</script>", page)
+            self.assertIn(r"\u003cscript\u003e", embedded)
 
 
 if __name__ == "__main__":
