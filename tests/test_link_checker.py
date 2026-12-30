@@ -113,11 +113,9 @@ https://site.org/fenced
         self.assertIn("12/12 (100.0%)", messages[-1])
         self.assertIn("reachable: 12", messages[-1])
 
-    def test_budget_does_not_count_unstarted_urls_as_checked(self):
+    def test_unstarted_urls_are_not_counted_as_checked(self):
         url = "https://site.org/1"
-        with patch.object(SCAN, "check_url") as checker:
-            results = SCAN.check_urls([url], checker=checker, budget=0, emit=lambda _: None)
-            checker.assert_not_called()
+        results = {}
         rows = [{"repository": "Example/Repo", "fork": False, "archived": False,
                  "documents": 1, "skippedDocuments": 0, "error": None, "commit": "a" * 40}]
         report = SCAN.build_report(rows, {"Example/Repo": {(url, "README.md", 1)}}, results)
@@ -125,6 +123,20 @@ https://site.org/fenced
         self.assertEqual(report["uniqueUrlsNotChecked"], 1)
         self.assertEqual(report["totals"]["notChecked"], 1)
         self.assertEqual(report["issues"], [])
+
+    def test_elapsed_time_does_not_stop_scheduling(self):
+        urls = ["https://site.org/" + str(i) for i in range(3)]
+        messages = []
+        calls = []
+        def check(url):
+            calls.append(url)
+            return "ok", "200"
+        clock = iter(range(0, 1000000, 7200))
+        with patch.object(SCAN.time, "monotonic", side_effect=lambda: next(clock)):
+            results = SCAN.check_urls(urls, checker=check, workers=1, per_host=1, emit=messages.append)
+        self.assertEqual(set(calls), set(urls))
+        self.assertEqual(len(results), 3)
+        self.assertIn("3/3 (100.0%)", messages[-1])
 
     def test_suspended_host_is_not_counted_as_checked(self):
         urls = ["https://blocked.org/" + str(i) for i in range(1000)]
