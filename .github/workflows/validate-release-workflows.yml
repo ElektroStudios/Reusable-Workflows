@@ -7,12 +7,14 @@ on:
       - '.github/actions/**'
       - 'examples/**'
       - 'tests/**'
+      - 'scripts/**'
   pull_request:
     paths:
       - '.github/workflows/**'
       - '.github/actions/**'
       - 'examples/**'
       - 'tests/**'
+      - 'scripts/**'
   workflow_dispatch:
 
 permissions:
@@ -41,6 +43,12 @@ jobs:
           set -euo pipefail
           "$(go env GOPATH)/bin/actionlint" -shellcheck= -pyflakes=
 
-      - name: Run release workflow regression tests
+      - name: Install Gitleaks for integration tests
         shell: bash
+        run: bash scripts/install-gitleaks.sh "$RUNNER_TEMP/gitleaks-bin"
+
+      - name: Run workflow regression tests
+        shell: bash
+        env:
+          TEST_GITLEAKS: ${{ runner.temp }}/gitleaks-bin/gitleaks
         run: python -m unittest discover -s tests -v
