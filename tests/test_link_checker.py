@@ -30,6 +30,11 @@ https://site.org/bare
 ![Image](https://site.org/image.png)
 <a href="https://site.org/html">HTML</a>
 <!-- https://site.org/comment -->
+
+| Example |
+| --- |
+| [Table link](https://site.org/table) |
+
 `https://site.org/inline-code`
 
 ```text
@@ -38,7 +43,8 @@ https://site.org/fenced
 """
         urls = {url for url, _ in SCAN.extract_links(source)}
         self.assertEqual(urls, {"https://site.org/a_(b)", "https://site.org/reference",
-                               "https://site.org/bare", "https://site.org/image.png", "https://site.org/html"})
+                               "https://site.org/bare", "https://site.org/image.png", "https://site.org/html",
+                               "https://site.org/table"})
 
     def test_url_policy(self):
         self.assertEqual(SCAN.normalize_url("https://SITE.org/page#section"), "https://site.org/page")

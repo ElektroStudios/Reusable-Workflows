@@ -94,10 +94,12 @@ def extract_links(source):
     parser = MarkdownIt("commonmark", {"html": True}).enable("table")
     linkifier = LinkifyIt()
     found = set()
+    line = 1
     for block in parser.parse(source):
-        if block.type not in ("inline", "html_block") or not block.map:
+        if block.map:
+            line = block.map[0] + 1
+        if block.type not in ("inline", "html_block"):
             continue
-        line = block.map[0] + 1
         tokens = block.children if block.type == "inline" else [block]
         markup = HTMLLinks()
         inside_link = 0
