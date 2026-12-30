@@ -1,0 +1,32 @@
+name: Collect release dependency metadata
+description: Preserve resolved .NET package metadata for the distribution SBOM without transferring build binaries.
+runs:
+  using: composite
+  steps:
+    - name: Collect resolved dependency metadata
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $target = Join-Path $env:RUNNER_TEMP 'release-dependencies'
+        New-Item -ItemType Directory -Path $target -Force | Out-Null
+        $source = Join-Path $env:GITHUB_WORKSPACE 'Source'
+        $count = 0
+        if (Test-Path -LiteralPath $source -PathType Container) {
+            foreach ($file in Get-ChildItem -LiteralPath $source -Recurse -File -Filter 'project.assets.json') {
+                $relative = [IO.Path]::GetRelativePath($env:GITHUB_WORKSPACE, $file.FullName)
+                $destination = Join-Path $target $relative
+                New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
+                Copy-Item -LiteralPath $file.FullName -Destination $destination
+                $count++
+            }
+        }
+        # A marker ensures the artifact exists even for projects without NuGet assets.
+        Set-Content -LiteralPath (Join-Path $target 'release-dependencies.txt') -Value "Resolved NuGet asset files: $count" -Encoding utf8NoBOM
+        Write-Host "Collected $count resolved NuGet asset files."
+    - name: Upload resolved dependency metadata
+      uses: actions/upload-artifact@v4
+      with:
+        name: release-dependencies
+        path: ${{ runner.temp }}/release-dependencies/
+        if-no-files-found: error
+        retention-days: 1
