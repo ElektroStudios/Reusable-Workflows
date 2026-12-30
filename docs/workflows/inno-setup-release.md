@@ -6,7 +6,7 @@
 
 Prepares Windows application distribution files from an existing build artifact and, when requested, creates a draft GitHub release. The caller is responsible for compiling and testing the application using its own build system.
 
-The workflow does not automatically publish a release or commit changes to the caller repository.
+The workflow does not automatically publish a release or commit changes to the caller repository. When invoked with the version output from [Release Preflight](release-preflight.md), it also generates a file inventory and an SPDX SBOM, tests the installer in a separate Windows runner and optionally records GitHub artifact attestations.
 
 ## Prerequisites
 
@@ -27,6 +27,8 @@ Repository file paths are relative to the caller repository root; the executable
 | `changelog-path` | string | Yes | — | Path to the UTF-8 Markdown changelog. |
 | `executable` | string | Yes | — | Main executable or DLL path relative to the root of the application artifact. Its existence is always verified; its Windows file version is used when no explicit version is provided. |
 | `release-version` | string | No | empty | Explicit release version supplied by the caller, for example from Python package metadata. Accepts three or four numeric components; existing version normalization still applies. |
+| `expected-version` | string | No | empty | Version returned by the preflight job. Enables the inventory, SBOM and installer smoke tests; the built version must match. |
+| `attest-artifacts` | boolean | No | `false` | Sign provenance for both public binaries and the portable ZIP SBOM. Requires a nonempty expected-version and supported repository visibility/plan. |
 | `remove-dotnet-development-files` | boolean | No | `true` | Remove PDB symbols and compiler-generated .NET XML documentation. Disable for non-.NET distributions that have already been pruned and validated by their own build system. |
 | `asset-prefix` | string | Yes | — | Distribution filename prefix, without version; spaces are allowed. |
 | `installer-name-format` | string | No | `{prefix}.{version}.setup.exe` | Installer filename template. |
@@ -36,7 +38,7 @@ Repository file paths are relative to the caller repository root; the executable
 | `mode` | string | No | `build-only` | Either `build-only` or `draft`. |
 | `replace-app-payload` | boolean | No | `false` | Discard all original files and subdirectories under `{app}` in a legacy source archive, replacing them with the caller's staged application files. The tracked ZIP is not modified. |
 
-No additional secrets or personal access tokens are required. The caller must allow `contents: read` for preparation and `contents: write` if creating a draft release.
+No additional secrets or personal access tokens are required. The caller must allow `contents: read` for preparation and `contents: write` if creating a draft release. When enabling attestations, grant `attestations: write` and `id-token: write` on the calling release job. Public repositories support attestations; private/internal repositories require GitHub Enterprise Cloud. The updated caller example enables attestations for public repositories only.
 
 ## Usage
 
@@ -57,8 +59,11 @@ jobs:
       # Main executable in the uploaded application artifact.
       executable: 'Winamp Song Sender.exe'
 
-      # Prefix for generated distribution filenames.
-      asset-prefix: 'Winamp.Song.Sender'
+      # Prefix and formats for generated distribution filenames.
+      asset-prefix: 'Winamp Song Sender'
+      installer-name-format: '{prefix} {version} SETUP.exe'
+      archive-name-format: '{prefix} {version} PORTABLE.zip'
+      source-archive-name-format: '{prefix} {version} INNO-SOURCE.zip'
 
       # Artifact uploaded by the preceding build job.
       artifact-name: application
@@ -66,6 +71,17 @@ jobs:
       # Prepare files without creating a release.
       mode: build-only
 ```
+
+## Enhanced release verification
+
+Use the complete caller example to run preflight before the build, collect dependency metadata during the build, and pass `expected-version: ${{ needs.preflight.outputs.version }}` to the release job. The composite action uploads `release-dependencies` (resolved `Source/**/project.assets.json` files) for one day; a marker is included for projects without NuGet assets. The release job compares the actual built version to the validated version.
+
+- **File inventory:** `metadata/FILE-INVENTORY.json` lists every file in the cleaned portable payload, including relative path, byte size, SHA-256, PE machine, effective architecture (including managed AnyCPU flags), Windows file version and product version where available. Non-PE files have no PE architecture or version.
+- **SBOM:** Microsoft SBOM Tool 4.1.13 generates `metadata/SBOM.spdx.json` (SPDX 2.2), using the portable payload, source checkout and collected NuGet metadata. Source-based detection can include build/test dependencies and may miss manually bundled or frozen dependencies; it is not a guarantee of exhaustive runtime component coverage.
+- **Installer smoke test:** a fresh Windows runner downloads the preview, silently installs into an isolated temporary directory, validates the main binary by hash, compares matching installed paths against the inventory, runs the uninstaller and checks that application binaries are gone. Missing original-relative-path entries are reported because installer components and paths can differ. The test does not launch the application, validate GUI behavior, or prove that registry entries and files outside the installation directory are removed. A required reboot or custom installer layout may require project-specific adaptation. Logs and `INSTALLER-TEST.json` are in a separate `installer-test-VERSION` artifact for seven days.
+- **Attestations:** after the installer test passes, GitHub signs provenance for the installer and portable ZIP, and a separate SBOM attestation for the ZIP. Both `build-only` and `draft` generate attestations when enabled, without creating tags in build-only mode. Attestations are not Windows Authenticode signatures. Verify the files with `gh attestation verify FILE --repo OWNER/REPO` or add `--predicate-type https://spdx.dev/Document` for the ZIP SBOM attestation.
+
+An unsuccessful required verification or attestation blocks draft creation. Only the original two distribution files are attached to a draft; metadata stays in the Actions preview and attestations are stored by GitHub.
 
 ## Filename customization
 
@@ -116,6 +132,8 @@ The paths below use the default filename formats. Custom formats change the file
 | `preparation/PREFIX.VERSION.inno-source.zip` | Updated installer sources, including both synchronized ISS copies. | No |
 | `SHA256SUMS.txt` | SHA-256 checksums, using paths relative to the extracted preview. | No |
 | `release-notes.md` | Version-specific changelog excerpt, used as the release description. | No |
+| `metadata/FILE-INVENTORY.json` | Cleaned application file inventory (when expected-version is provided). | No |
+| `metadata/SBOM.spdx.json` | SPDX software bill of materials (when expected-version is provided). | No |
 
 The preview artifact is named `release-preview-VERSION` and is retained for seven days. The source ZIP tracked by the caller is left unchanged. Only the two files in `assets/` are attached to a draft release. GitHub may also display its automatically generated repository source archives; those are not uploaded by this workflow.
 
@@ -129,4 +147,4 @@ The preview artifact is named `release-preview-VERSION` and is retained for seve
 
 ## Validation
 
-A Windows preview build for Winamp Song Sender has completed successfully using an earlier revision of this workflow. The latest changes and draft creation require their own end-to-end verification.
+A Windows preview build for Winamp Song Sender has completed successfully using an earlier revision of this workflow. The enhanced preflight, inventory, SBOM, installer testing and attestation steps require representative end-to-end verification. No successful Windows smoke test or attestation is claimed merely because a workflow file was committed.
