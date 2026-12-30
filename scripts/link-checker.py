@@ -478,7 +478,16 @@ def build_report(rows, locations, results):
     return {"schemaVersion": 3, "repositories": rows, "totals": dict(summary),
             "uniqueUrlsDiscovered": len(discovered), "uniqueUrlsChecked": len(completed),
             "uniqueUrlsSkipped": len(skipped),
-            "uniqueUrlsNotChecked": len(discovered.difference(completed, skipped)), "issues": issues}
+            "uniqueUrlsNotChecked": len(discovered.difference(completed, skipped)),
+            "uniqueUrlsUnscheduled": len(discovered.difference(results)), "issues": issues}
+
+
+def report_exit_code(document):
+    """Fail on collection or scheduler errors, not on external host restrictions."""
+    if document["uniqueUrlsUnscheduled"] or any(
+            row["error"] or row["skippedDocuments"] for row in document["repositories"]):
+        return 2
+    return 0
 
 
 def render_report(output, document):
@@ -491,7 +500,10 @@ def render_report(output, document):
     totals = document["totals"]
     incomplete = [r for r in rows if r["error"] or r["skippedDocuments"]]
     affected = [r for r in rows if r["counts"]["broken"]]
-    lines = ["# Documentation link check", "",
+    status = ("Incomplete: repository collection or scheduler error" if report_exit_code(document) else
+              "Completed with unchecked URLs due to external restrictions" if document["uniqueUrlsNotChecked"] else
+              "Completed")
+    lines = ["# Documentation link check", "", f"**Run status: {status}**", "",
              f"- Repositories selected: **{len(rows)}**",
              f"- Repositories with repeated HTTP 404/410: **{len(affected)}**",
              f"- Broken link locations: **{totals.get('broken', 0)}**",
@@ -551,9 +563,11 @@ def main():
     document["scope"] = args.scope
     render_report(args.output, document)
     print(f"Report: {len(document['issues'])} broken link locations. See the run summary.", flush=True)
-    if document["uniqueUrlsNotChecked"] or any(row["error"] or row["skippedDocuments"] for row in rows):
-        print("::warning::Some documents or URLs could not be checked; see the incomplete report.", flush=True)
+    if report_exit_code(document):
+        print("::error::Repository collection or link scheduling did not complete; see the report.", flush=True)
         return 2
+    if document["uniqueUrlsNotChecked"]:
+        print(f"::warning::{document['uniqueUrlsNotChecked']} URLs could not be checked because of external host restrictions; see the report.", flush=True)
     if document["issues"]:
         print("::warning::Repeated missing-link responses detected; see the report.", flush=True)
     return 0

@@ -121,6 +121,7 @@ https://site.org/fenced
         report = SCAN.build_report(rows, {"Example/Repo": {(url, "README.md", 1)}}, results)
         self.assertEqual(report["uniqueUrlsChecked"], 0)
         self.assertEqual(report["uniqueUrlsNotChecked"], 1)
+        self.assertEqual(SCAN.report_exit_code(report), 2)
         self.assertEqual(report["totals"]["notChecked"], 1)
         self.assertEqual(report["issues"], [])
 
@@ -155,6 +156,12 @@ https://site.org/fenced
         report = SCAN.build_report([row], {"Example/Repo": {(url, "README.md", 1) for url in urls}}, results)
         self.assertEqual(report["uniqueUrlsChecked"], 1)
         self.assertEqual(report["uniqueUrlsNotChecked"], 999)
+        self.assertEqual(SCAN.report_exit_code(report), 0)
+        row["error"] = "Repository clone failed"
+        self.assertEqual(SCAN.report_exit_code(report), 2)
+        row["error"] = None
+        row["skippedDocuments"] = 1
+        self.assertEqual(SCAN.report_exit_code(report), 2)
         self.assertEqual(report["totals"]["notChecked"], 999)
         self.assertEqual(report["totals"]["unverified"], 1)
         self.assertEqual(report["issues"], [])
