@@ -519,9 +519,10 @@ jobs:
           Copy-Item -LiteralPath $documents[0].FullName -Destination (Join-Path $metadata 'SBOM.spdx.json')
           'Generated SPDX SBOM (distribution files and detected source dependencies).' >> $env:GITHUB_STEP_SUMMARY
 
-      - name: Scan distribution files with VirusTotal
-        id: virustotal
+      - name: Scan installer with VirusTotal
+        id: vt_installer
         if: steps.vt_config.outputs.enabled == 'true'
+        continue-on-error: true
         timeout-minutes: 15
         uses: crazy-max/ghaction-virustotal@e338d7743af4267f083fbdbe7e7989b67479629b
         with:
@@ -530,14 +531,32 @@ jobs:
           reuse_existing_report: true
           update_release_body: false
           summary: false
-          files: |
-            ${{ runner.temp }}/release-work/assets/*.exe
-            ${{ runner.temp }}/release-work/assets/*.zip
-      - name: Append VirusTotal reports to release notes
+          files: ${{ runner.temp }}/release-work/assets/${{ steps.prepare.outputs.installer-name }}
+      - name: Respect VirusTotal API request limit
         if: steps.vt_config.outputs.enabled == 'true'
+        shell: pwsh
+        run: Start-Sleep -Seconds 60
+      - name: Scan portable archive with VirusTotal
+        id: vt_archive
+        if: steps.vt_config.outputs.enabled == 'true'
+        continue-on-error: true
+        timeout-minutes: 15
+        uses: crazy-max/ghaction-virustotal@e338d7743af4267f083fbdbe7e7989b67479629b
+        with:
+          vt_api_key: ${{ secrets.VT_API_KEY }}
+          request_rate: 4
+          reuse_existing_report: true
+          update_release_body: false
+          summary: false
+          files: ${{ runner.temp }}/release-work/assets/${{ steps.prepare.outputs.archive-name }}
+      - name: Append VirusTotal reports to release notes
         shell: python
         env:
-          VT_ANALYSIS: ${{ steps.virustotal.outputs.analysis }}
+          VT_ENABLED: ${{ steps.vt_config.outputs.enabled }}
+          VT_INSTALLER_ANALYSIS: ${{ steps.vt_installer.outputs.analysis }}
+          VT_ARCHIVE_ANALYSIS: ${{ steps.vt_archive.outputs.analysis }}
+          VT_INSTALLER_OUTCOME: ${{ steps.vt_installer.outcome }}
+          VT_ARCHIVE_OUTCOME: ${{ steps.vt_archive.outcome }}
           INSTALLER_NAME: ${{ steps.prepare.outputs.installer-name }}
           ARCHIVE_NAME: ${{ steps.prepare.outputs.archive-name }}
         run: |
@@ -545,26 +564,54 @@ jobs:
           from pathlib import Path, PureWindowsPath
           from urllib.parse import urlsplit
 
-          names = (os.environ['INSTALLER_NAME'], os.environ['ARCHIVE_NAME'])
-          reports = {}
-          for entry in os.environ['VT_ANALYSIS'].split(','):
-              path, separator, url = entry.partition('=')
-              name = PureWindowsPath(path).name
-              parsed = urlsplit(url)
-              if not separator or name not in names or name in reports:
-                  raise ValueError(f'Unexpected VirusTotal report entry for {name!r}.')
+          def report_url(analysis, expected_name):
+              # Each action processes one file, so an incomplete scan cannot discard the other report.
+              path, separator, url = analysis.partition('=')
+              if not separator or PureWindowsPath(path).name != expected_name:
+                  return None
+              if any(c.isspace() or c in '<>(),' for c in url):
+                  return None
+              try:
+                  parsed = urlsplit(url)
+              except ValueError:
+                  return None
               if (parsed.scheme != 'https' or parsed.netloc != 'www.virustotal.com'
                       or not parsed.path.startswith(('/gui/file/', '/gui/file-analysis/'))
-                      or any(c in url for c in (' ', '\r', '\n', '<', '>', '(', ')'))):
-                  raise ValueError(f'Invalid VirusTotal report URL for {name!r}.')
-              reports[name] = url
-          if set(reports) != set(names):
-              raise ValueError('Expected VirusTotal reports for both distribution files.')
-          notes_path = Path(os.environ['RUNNER_TEMP']) / 'release-work' / 'release-notes.md'
-          notes = notes_path.read_text(encoding='utf-8').rstrip()
-          # Use angle-bracket destinations to preserve URLs in Markdown.
-          links = '\n'.join(f'- [{name}](<{reports[name]}>)' for name in names)
-          notes_path.write_text(f'{notes}\n\n## VirusTotal reports\n\n{links}\n', encoding='utf-8')
+                      or parsed.path.rstrip('/') in ('/gui/file', '/gui/file-analysis')):
+                  return None
+              return url
+
+          def main():
+              lines = []
+              if os.environ['VT_ENABLED'] != 'true':
+                  lines.append('*VirusTotal scanning was not configured for this build.*')
+              else:
+                  reports = 0
+                  incomplete = False
+                  for kind, name in (('INSTALLER', os.environ['INSTALLER_NAME']),
+                                     ('ARCHIVE', os.environ['ARCHIVE_NAME'])):
+                      outcome = os.environ[f'VT_{kind}_OUTCOME']
+                      url = report_url(os.environ[f'VT_{kind}_ANALYSIS'], name)
+                      if url is not None:
+                          lines.append(f'- [{name}](<{url}>)')
+                          reports += 1
+                      else:
+                          lines.append(f'- {name}: report unavailable.')
+                      if outcome != 'success' or url is None:
+                          incomplete = True
+                          print(f'::warning::VirusTotal scan did not complete successfully for {name} (outcome: {outcome}).')
+                  if reports == 0:
+                      lines.insert(0, '*VirusTotal reports are currently unavailable.*\n')
+                  elif incomplete:
+                      lines.insert(0, '*VirusTotal scanning was incomplete; available report links are listed below.*\n')
+
+              notes_path = Path(os.environ['RUNNER_TEMP']) / 'release-work' / 'release-notes.md'
+              notes = notes_path.read_text(encoding='utf-8').rstrip()
+              body = '\n'.join(lines)
+              notes_path.write_text(f'{notes}\n\n## VirusTotal reports\n\n{body}\n', encoding='utf-8')
+
+          if __name__ == '__main__':
+              main()
 
       - name: Append antivirus notice to release notes
         shell: python
