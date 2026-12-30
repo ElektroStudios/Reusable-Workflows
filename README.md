@@ -8,9 +8,14 @@ The repository is intended for general-purpose automation across projects, regar
 
 | Workflow&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Description |
 | --- | --- |
-| [Inno Setup Release](.github/workflows/inno-setup-release.yml) | Package prebuilt Windows applications, compile Inno Setup installers and prepare draft GitHub releases. [Documentation](docs/workflows/inno-setup-release.md) |
+| [Inno Setup Release](.github/workflows/inno-setup-release.yml) | Package prebuilt Windows applications, compile and test Inno Setup installers, generate distribution inventories and SBOMs, attest artifacts and prepare draft releases. [Documentation](docs/workflows/inno-setup-release.md) |
+| [Release Preflight](.github/workflows/release-preflight.yml) | Validate release metadata, changelog, installer sources and duplicate versions before compilation. [Documentation](docs/workflows/release-preflight.md) |
 
 The catalog lists implemented workflows only. Additional workflows can be introduced independently for continuous integration, testing, code quality, security, documentation, repository maintenance, deployment or other automation needs.
+
+## Shared actions
+
+- [Collect release dependency metadata](.github/actions/collect-release-dependencies/action.yml): transfer resolved NuGet metadata from the build job to SBOM generation.
 
 ## Getting started
 
