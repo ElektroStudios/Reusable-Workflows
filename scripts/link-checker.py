@@ -168,12 +168,18 @@ def public_addresses(host, port):
     return addresses
 
 
+class HostDeferred(Exception):
+    """The host is not accepting automated requests."""
+
+
 class HostGate:
     def __init__(self):
         self.lock = threading.Lock()
         self.slots = threading.BoundedSemaphore(2)
         self.next_request = 0.0
         self.limited = False
+        self.reason = None
+        self.forbidden = 0
 
     def wait(self):
         with self.lock:
@@ -183,11 +189,30 @@ class HostGate:
             delay = max(0, self.next_request - now)
             self.next_request = max(now, self.next_request) + 0.35
         time.sleep(delay)
-        return True
+        with self.lock:
+            return not self.limited
+
+    def observe(self, code):
+        with self.lock:
+            if self.limited:
+                return
+            self.forbidden = self.forbidden + 1 if code == 403 else 0
+            if code == 429 or self.forbidden >= 5:
+                self.limited = True
+                self.reason = "HTTP 429 rate limit" if code == 429 else "Five consecutive HTTP 403 responses"
 
 
 GATES = defaultdict(HostGate)
 GATES_LOCK = threading.Lock()
+
+
+def blocked_host_reason(host):
+    with GATES_LOCK:
+        gate = GATES.get(host)
+    if gate is None:
+        return None
+    with gate.lock:
+        return gate.reason
 
 
 def request_once(url):
@@ -199,7 +224,7 @@ def request_once(url):
         raise OSError("Host concurrency limit wait expired.")
     try:
         if not gate.wait():
-            return 429, None
+            raise HostDeferred(gate.reason or "Host requests suspended")
         addresses = public_addresses(p.hostname, port)
         last_error = None
         for address in addresses[:2]:
@@ -218,9 +243,7 @@ def request_once(url):
                                                               "Accept": "*/*", "Connection": "close"})
                     response = connection.getresponse()
                     code, location = response.status, response.getheader("Location")
-                    if code == 429:
-                        with gate.lock:
-                            gate.limited = True
+                    gate.observe(code)
                     response.close()
                     return code, location
             except (OSError, http.client.HTTPException) as exc:
@@ -238,6 +261,8 @@ def follow(url, request=request_once):
         visited.add(url)
         try:
             code, location = request(url)
+        except HostDeferred as exc:
+            return "deferred", str(exc)
         except ValueError:
             return "skipped", "Non-public or unsafe destination"
         except (OSError, http.client.HTTPException):
@@ -290,26 +315,30 @@ def collect(owner, entry, scope):
     last_update = time.monotonic()
     try:
         with tempfile.TemporaryDirectory(prefix="link-audit-") as directory:
-            git(directory, "clone", "--bare", "--depth=1", "--single-branch", "--no-tags",
-                "--quiet", "--", f"https://github.com/{repo}.git", "repo.git", timeout=300)
+            clone_args = ["clone", "--bare", "--depth=1", "--single-branch", "--no-tags", "--quiet"]
+            if scope == "readme-only":
+                # GitHub supports partial clone: do not download unrelated source/binary blobs.
+                clone_args.append("--filter=blob:none")
+            git(directory, *clone_args, "--", f"https://github.com/{repo}.git", "repo.git", timeout=300)
             root = Path(directory) / "repo.git"
             refs = git(root, "for-each-ref", "--format=%(refname)")
             if not refs:
                 return row, links
             row["commit"] = git(root, "rev-parse", "HEAD").decode("ascii").strip()
-            tree = git(root, "ls-tree", "-r", "-z", "-l", "HEAD")
+            tree = git(root, "ls-tree", "-z", "HEAD") if scope == "readme-only" else git(root, "ls-tree", "-r", "-z", "-l", "HEAD")
             for item in tree.split(b"\0"):
                 if not item:
                     continue
                 metadata, rawpath = item.split(b"\t", 1)
-                mode, kind, oid, size = metadata.split()
+                mode, kind, oid, *sizes = metadata.split()
                 path = rawpath.decode("utf-8", errors="replace")
                 if not is_document(path, scope) or kind != b"blob" or mode == b"120000":
                     continue
-                if int(size) > MAX_FILE:
-                    row["skippedDocuments"] += 1
-                    continue
                 try:
+                    size = int(sizes[0]) if sizes else int(git(root, "cat-file", "-s", oid.decode("ascii")))
+                    if size > MAX_FILE:
+                        row["skippedDocuments"] += 1
+                        continue
                     source = git(root, "cat-file", "blob", oid.decode("ascii")).decode("utf-8-sig")
                     for target, line in extract_links(source):
                         # External HTTP(S) only: site-relative paths and fragments require
@@ -370,15 +399,15 @@ def check_urls(urls, checker=check_url, workers=24, per_host=2, budget=3600, hea
     started = time.monotonic()
     deadline = started + budget
     last_log = started
-    last_count = 0
     pending = {}
     emit(f"Phase 2/2: checking {total} unique URLs across {len(hosts)} hosts.")
     def progress():
         elapsed = max(0, int(time.monotonic() - started))
-        percentage = 100 if not total else len(results) * 100 / total
-        emit(f"Link check: {len(results)}/{total} ({percentage:.1f}%) | "
+        checked = len(results) - counts["deferred"] - counts["skipped"]
+        percentage = 100 if not total else checked * 100 / total
+        emit(f"Link check: {checked}/{total} ({percentage:.1f}%) | "
              f"reachable: {counts['ok']} | broken: {counts['broken']} | "
-             f"unverified: {counts['unverified']} | skipped: {counts['skipped']} | "
+             f"unverified: {counts['unverified']} | deferred: {counts['deferred']} | skipped: {counts['skipped']} | "
              f"active: {len(pending)} | remaining: {total - len(results)} | elapsed: {elapsed}s")
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
@@ -390,6 +419,16 @@ def check_urls(urls, checker=check_url, workers=24, per_host=2, budget=3600, hea
                     if len(pending) >= workers:
                         break
                     host = hosts.popleft()
+                    reason = blocked_host_reason(host)
+                    if reason:
+                        remaining = queues[host]
+                        number = len(remaining)
+                        for url in remaining:
+                            results[url] = ("deferred", reason)
+                        counts["deferred"] += number
+                        remaining.clear()
+                        emit(f"Host suspended: {host} | {number} URLs not checked | {reason}")
+                        continue
                     if active[host] < per_host:
                         url = queues[host].popleft()
                         pending[executor.submit(checker, url)] = (host, url)
@@ -409,9 +448,9 @@ def check_urls(urls, checker=check_url, workers=24, per_host=2, budget=3600, hea
                 results[url] = outcome
                 counts[outcome[0]] += 1
             now = time.monotonic()
-            if now - last_log >= heartbeat or len(results) - last_count >= 100:
+            if now - last_log >= heartbeat:
                 progress()
-                last_log, last_count = now, len(results)
+                last_log = now
             if time.monotonic() >= deadline and hosts:
                 hosts.clear()
                 emit("Link-check time budget reached. Unstarted URLs will be reported as not checked; finishing active requests.")
@@ -430,18 +469,21 @@ def build_report(rows, locations, results):
     for row in rows:
         counts = Counter()
         for url, path, line in locations[row["repository"]]:
-            state, reason = results.get(url, ("unverified", "Check did not complete")) if url else ("skipped", "Example or unsafe URL")
-            counts[state] += 1
+            state, reason = results.get(url, ("deferred", "Check did not start before time budget")) if url else ("skipped", "Example or unsafe URL")
+            counts["notChecked" if state == "deferred" else state] += 1
             if state == "broken":
                 issues.append({"repository": row["repository"], "commit": row["commit"], "file": path,
                                "line": line, "url": safe_display(url), "reason": reason})
-        row["counts"] = {key: counts[key] for key in ("ok", "broken", "unverified", "skipped")}
+        row["counts"] = {key: counts[key] for key in ("ok", "broken", "unverified", "skipped", "notChecked")}
         summary.update(counts)
     issues.sort(key=lambda x: (x["repository"].casefold(), x["file"], x["line"], x["url"]))
     discovered = {url for links in locations.values() for url, _, _ in links if url}
-    return {"schemaVersion": 2, "repositories": rows, "totals": dict(summary),
-            "uniqueUrlsDiscovered": len(discovered), "uniqueUrlsChecked": len(results),
-            "uniqueUrlsNotChecked": len(discovered.difference(results)), "issues": issues}
+    completed = {url for url, result in results.items() if result[0] not in ("deferred", "skipped")}
+    skipped = {url for url, result in results.items() if result[0] == "skipped"}
+    return {"schemaVersion": 3, "repositories": rows, "totals": dict(summary),
+            "uniqueUrlsDiscovered": len(discovered), "uniqueUrlsChecked": len(completed),
+            "uniqueUrlsSkipped": len(skipped),
+            "uniqueUrlsNotChecked": len(discovered.difference(completed, skipped)), "issues": issues}
 
 
 def render_report(output, document):
@@ -459,7 +501,8 @@ def render_report(output, document):
              f"- Repositories with repeated HTTP 404/410: **{len(affected)}**",
              f"- Broken link locations: **{totals.get('broken', 0)}**",
              f"- Unique URLs checked: **{document['uniqueUrlsChecked']} / {document['uniqueUrlsDiscovered']}**",
-             f"- Unique URLs not checked (time budget reached): **{document['uniqueUrlsNotChecked']}**",
+             f"- Unique URLs not checked (host suspended or time budget reached): **{document['uniqueUrlsNotChecked']}**",
+             f"- Unique URLs skipped by destination safety checks: **{document['uniqueUrlsSkipped']}**",
              f"- Unverified link locations (blocked, limited or transient): **{totals.get('unverified', 0)}**",
              f"- Repositories with incomplete document scans: **{len(incomplete)}**", "",
              "Download the report above and open REPORT.html. Only repeated 404/410 responses appear as broken links.",
@@ -485,7 +528,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--owner", required=True)
     parser.add_argument("--repository", default="")
-    parser.add_argument("--scope", choices=("all-markdown", "readme-only"), default="all-markdown")
+    parser.add_argument("--scope", choices=("all-markdown", "readme-only"), default="readme-only")
     parser.add_argument("--include-archived", type=boolean, default=True)
     parser.add_argument("--include-forks", type=boolean, default=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -501,7 +544,14 @@ def main():
     rows, locations = collect_repositories(args.owner, entries, args.scope)
     # Deduplicate across every repository before making external requests.
     urls = sorted({url for links in locations.values() for url, _, _ in links if url})
-    results = check_urls(urls)
+    print("Largest repositories by unique HTTP(S) URL count:", flush=True)
+    for row in sorted(rows, key=lambda r: len({url for url, _, _ in locations[r["repository"]] if url}), reverse=True)[:10]:
+        number = len({url for url, _, _ in locations[row["repository"]] if url})
+        print(f"  {row['repository']}: {number} unique URLs", flush=True)
+    print("Largest hosts by unique URL count:", flush=True)
+    for host, number in Counter(urlparse.urlsplit(url).hostname for url in urls).most_common(10):
+        print(f"  {host}: {number} unique URLs", flush=True)
+    results = check_urls(urls, budget=600 if args.scope == "readme-only" else 3600)
     document = build_report(rows, locations, results)
     document["scope"] = args.scope
     render_report(args.output, document)

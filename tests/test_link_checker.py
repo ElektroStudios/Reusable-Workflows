@@ -123,11 +123,73 @@ https://site.org/fenced
         report = SCAN.build_report(rows, {"Example/Repo": {(url, "README.md", 1)}}, results)
         self.assertEqual(report["uniqueUrlsChecked"], 0)
         self.assertEqual(report["uniqueUrlsNotChecked"], 1)
+        self.assertEqual(report["totals"]["notChecked"], 1)
+        self.assertEqual(report["issues"], [])
+
+    def test_suspended_host_is_not_counted_as_checked(self):
+        urls = ["https://blocked.org/" + str(i) for i in range(1000)]
+        messages = []
+        calls = []
+        def check(url):
+            calls.append(url)
+            SCAN.GATES["blocked.org"].observe(429)
+            return "unverified", "HTTP 429"
+        with patch.object(SCAN, "GATES", SCAN.defaultdict(SCAN.HostGate)):
+            results = SCAN.check_urls(urls, checker=check, workers=1, per_host=1, emit=messages.append)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(sum(r[0] == "deferred" for r in results.values()), 999)
+        row = {"repository": "Example/Repo", "fork": False, "archived": False,
+               "documents": 1, "skippedDocuments": 0, "error": None, "commit": "a" * 40}
+        report = SCAN.build_report([row], {"Example/Repo": {(url, "README.md", 1) for url in urls}}, results)
+        self.assertEqual(report["uniqueUrlsChecked"], 1)
+        self.assertEqual(report["uniqueUrlsNotChecked"], 999)
+        self.assertEqual(report["totals"]["notChecked"], 999)
         self.assertEqual(report["totals"]["unverified"], 1)
         self.assertEqual(report["issues"], [])
+
+    def test_repeated_forbidden_suspends_host_but_success_resets_counter(self):
+        gate = SCAN.HostGate()
+        for _ in range(4):
+            gate.observe(403)
+        self.assertFalse(gate.limited)
+        gate.observe(200)
+        for _ in range(4):
+            gate.observe(403)
+        self.assertFalse(gate.limited)
+        gate.observe(403)
+        self.assertTrue(gate.limited)
+
+    def test_readme_collection_uses_partial_clone_and_root_tree_only(self):
+        entry = {"name": "Repo", "fork": True, "archived": False}
+        calls = []
+        def fake_git(root, *args, **kwargs):
+            calls.append(args)
+            if args[0] == "clone":
+                return b""
+            if args[0] == "for-each-ref":
+                return b"refs/heads/main"
+            if args[0] == "rev-parse":
+                return b"a" * 40
+            if args[0] == "ls-tree":
+                return b"100644 blob abcd\tREADME.md\0" + b"100644 blob efgh\tProgram.vb\0"
+            if args[:2] == ("cat-file", "-s"):
+                return b"30"
+            if args[:2] == ("cat-file", "blob"):
+                return b"[Link](https://site.org/)"
+            raise AssertionError(args)
+        with patch.object(SCAN, "git", side_effect=fake_git):
+            row, links = SCAN.collect("Example", entry, "readme-only")
+        self.assertIn("--filter=blob:none", calls[0])
+        self.assertIn(("ls-tree", "-z", "HEAD"), calls)
+        self.assertEqual(row["documents"], 1)
+        self.assertEqual(links, {("https://site.org/", "README.md", 1)})
+        self.assertNotIn(("cat-file", "blob", "efgh"), calls)
 
     def test_scope(self):
         self.assertTrue(SCAN.is_document("README.md", "readme-only"))
         self.assertFalse(SCAN.is_document("docs/README.md", "readme-only"))
         self.assertTrue(SCAN.is_document("docs/README.md", "all-markdown"))
         self.assertFalse(SCAN.is_document("docs/index.html", "all-markdown"))
+        for path in ("Source/Form.vb", "Source/Program.cs", "data.json", "README.xml", "script.py", "docs/index.html"):
+            for scope in ("all-markdown", "readme-only"):
+                self.assertFalse(SCAN.is_document(path, scope), (path, scope))
