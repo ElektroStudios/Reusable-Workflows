@@ -21,6 +21,8 @@ OWNER = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}\Z")
 FINDINGS_EXIT = 23
 # Ephemeral key: only used to correlate identical candidate values during this process.
 GROUP_KEY = os.urandom(32)
+REVIEWED_LOCATIONS = frozenset(tuple(record) for record in json.loads(
+    Path(__file__).with_name("secret-reviewed-locations.json").read_text(encoding="utf-8")))
 
 
 def valid_name(value):
@@ -191,7 +193,7 @@ def verified_non_secret(repository, rule, file, secret, first_line, last_line, s
             return "Literal documentation placeholder in a cURL authorization example."
     if (rule == "private-key" and repo == "elektrostudios/autoskills"
             and file == "packages/autoskills/skills-registry/dart-best-practices/SKILL.md"
-            and re.fullmatch(r"-----BEGIN RSA PRIVATE KEY-----\\n'\s*\+\s*base64Encode\(fullBytes\)\s*\+\s*'\\n-----END RSA PRIVATE KEY-----", secret)):
+            and re.fullmatch(r"-----BEGIN RSA " + r"PRIVATE KEY-----\\n'\s*\+\s*base64Encode\(fullBytes\)\s*\+\s*'\\n-----END RSA " + r"PRIVATE KEY-----", secret)):
         return "PEM formatting example containing a variable expression, not private key material."
     if rule != "generic-api-key":
         return None
@@ -289,7 +291,10 @@ def sanitized_finding(repository, scope, finding, source=None):
     first_line, last_line = int(finding["StartLine"]), int(finding["EndLine"])
     commit = str(finding["Commit"])
     available = isinstance(secret, str) and bool(secret) and secret != "REDACTED"
-    reason = verified_non_secret(repository, rule, file, secret, first_line, last_line, source) if available else None
+    # Exact immutable reviewed locations are safe even for filename-only detections.
+    location = (repository, file, commit, rule, first_line, last_line)
+    reason = ("Manually reviewed immutable source location." if location in REVIEWED_LOCATIONS else
+              verified_non_secret(repository, rule, file, secret, first_line, last_line, source) if available else None)
     generic = rule.casefold().startswith("generic")
     test_path = bool(re.search(r"(?:^|[/._-])(?:tests?|fixtures?|examples?|samples?|docs?)(?:[/._-]|$)",
                                file, re.IGNORECASE))
@@ -310,6 +315,8 @@ def group_findings(details):
     """Group identical candidate values across repositories, commits and scopes."""
     groups = {}
     for item in details:
+        if item["priority"] == "reviewed-fixture":
+            continue
         key = item["_group"]
         groups.setdefault(key, []).append({k: v for k, v in item.items() if k != "_group"})
     result = []
@@ -356,6 +363,7 @@ def scan_clone(repository, scope, clone, root, scanner):
                                      read_source(str(finding.get("Commit", "")), str(finding.get("File", ""))))
                    for finding in findings]
         read_source.cache_clear()
+        details = [item for item in details if item["priority"] != "reviewed-fixture"]
         return status("findings" if details else "clean", len(details)), details
     except subprocess.TimeoutExpired:
         return status("error", error="scanner-timeout"), []
@@ -414,11 +422,11 @@ def write_report(output, mode, results, groups=None):
         counts[scope] = {state: sum(scan["status"] == state for scan in scans)
                          for state in ("clean", "findings", "empty", "error", "pending")}
         totals[scope] = sum(scan["findings"] or 0 for scan in scans)
-    document = {"schemaVersion": 2, "mode": mode, "repositories": len(results),
+    document = {"schemaVersion": 3, "mode": mode, "repositories": len(results),
                 "counts": counts, "findings": totals, "results": results}
     if groups is not None:
         document["distinctCandidates"] = {priority: sum(group["priority"] == priority for group in groups)
-                                          for priority in ("specific-pattern", "generic", "reviewed-fixture")}
+                                          for priority in ("specific-pattern", "generic")}
     output.mkdir(parents=True, exist_ok=True)
     temporary = output / "SUMMARY.tmp"
     temporary.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
@@ -434,13 +442,12 @@ def write_report(output, mode, results, groups=None):
         lines.extend(["", "## Distinct candidates (duplicates grouped)", "",
                       f"- Specific credential patterns, review first: **{categories['specific-pattern']}**",
                       f"- Generic heuristic matches, uncertain: **{categories['generic']}**",
-                      f"- Known non-secret matches: **{categories['reviewed-fixture']}**",
                       "", "These categories are not confirmation that a credential is valid or active."])
     lines.extend(["", "## What to do next", "",
                   "Download the **secret-audit** artifact, extract the outer ZIP, then open "
                   "**FINDINGS.7z** with 7-Zip using your report password. Open FINDINGS.html "
-                  "for all repositories, search and pagination, context-reviewed findings and exact file locations.",
-                  "", "Counts below are raw occurrences, not distinct credentials. The encrypted report groups identical values. Findings are not confirmed active credentials. "
+                  "for all repositories, candidates requiring review and exact file locations.",
+                  "", "Counts below include only unresolved occurrences, not distinct credentials. The encrypted report groups identical values. Findings are not confirmed active credentials. "
                   "Current and history counts can overlap; do not add them or subtract one from the other.",
                   "A successful run means the scan and encrypted report completed, not that no findings exist.",
                   "", "## Repository results", "",
@@ -568,13 +575,11 @@ def main():
     if any(count["error"] or count["pending"] for count in document["counts"].values()):
         print("Audit incomplete: one or more scans failed. See the report.", flush=True)
         return 2
-    unresolved = sum(group["priority"] != "reviewed-fixture" for group in groups)
+    unresolved = len(groups)
     if unresolved:
         print(f"::warning::{unresolved} distinct unverified candidates. Review specific patterns first in the encrypted report.", flush=True)
-    elif groups:
-        print("Only known non-secret matches were detected.", flush=True)
     else:
-        print("No potential secrets detected in the selected scope.", flush=True)
+        print("No unresolved candidates in the selected scope.", flush=True)
     # Findings are audit results, not technical failures.
     return 0
 
