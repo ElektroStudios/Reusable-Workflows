@@ -23,6 +23,8 @@ FINDINGS_EXIT = 23
 GROUP_KEY = os.urandom(32)
 REVIEWED_LOCATIONS = frozenset(tuple(record) for record in json.loads(
     Path(__file__).with_name("secret-reviewed-locations.json").read_text(encoding="utf-8")))
+REVIEWED_SOURCE = frozenset((repo, file, rule, digest) for digest, repo, file, rule in json.loads(
+    Path(__file__).with_name("secret-reviewed-source.json").read_text(encoding="utf-8")))
 
 
 def valid_name(value):
@@ -281,6 +283,23 @@ def verified_non_secret(repository, rule, file, secret, first_line, last_line, s
     return None
 
 
+def reviewed_source_matches(repository, file, rule, first_line, last_line, source):
+    """Match only the exact reviewed source range in the same repository and file."""
+    if source is None:
+        return False
+    lines, _ = source
+    if first_line == last_line == 0:
+        selected = lines
+    elif 1 <= first_line <= last_line <= len(lines):
+        selected = lines[first_line - 1:last_line]
+    else:
+        return False
+    if not selected:
+        return False
+    digest = hashlib.sha256("\n".join(selected).encode("utf-8")).hexdigest()
+    return (repository, file, rule, digest) in REVIEWED_SOURCE
+
+
 def sanitized_finding(repository, scope, finding, source=None):
     # Raw candidates are used locally for grouping and review only.
     if not isinstance(finding, dict):
@@ -293,8 +312,12 @@ def sanitized_finding(repository, scope, finding, source=None):
     available = isinstance(secret, str) and bool(secret) and secret != "REDACTED"
     # Exact immutable reviewed locations are safe even for filename-only detections.
     location = (repository, file, commit, rule, first_line, last_line)
-    reason = ("Manually reviewed immutable source location." if location in REVIEWED_LOCATIONS else
-              verified_non_secret(repository, rule, file, secret, first_line, last_line, source) if available else None)
+    if location in REVIEWED_LOCATIONS:
+        reason = "Manually reviewed immutable source location."
+    elif reviewed_source_matches(repository, file, rule, first_line, last_line, source):
+        reason = "Unchanged manually reviewed source range."
+    else:
+        reason = verified_non_secret(repository, rule, file, secret, first_line, last_line, source) if available else None
     generic = rule.casefold().startswith("generic")
     test_path = bool(re.search(r"(?:^|[/._-])(?:tests?|fixtures?|examples?|samples?|docs?)(?:[/._-]|$)",
                                file, re.IGNORECASE))
@@ -323,12 +346,10 @@ def group_findings(details):
     for occurrences in groups.values():
         occurrences.sort(key=lambda item: (item["scope"] != "current", item["repository"].casefold(),
                                            item["file"], item["startLine"], item["commit"]))
-        priorities = {item["priority"] for item in occurrences}
-        priority = ("specific-pattern" if "specific-pattern" in priorities else
-                    "generic" if "generic" in priorities else "reviewed-fixture")
+        priority = "specific-pattern" if any(item["priority"] == "specific-pattern" for item in occurrences) else "generic"
         result.append({"priority": priority, "current": any(item["scope"] == "current" for item in occurrences),
                        "occurrences": occurrences})
-    rank = {"specific-pattern": 0, "generic": 1, "reviewed-fixture": 2}
+    rank = {"specific-pattern": 0, "generic": 1}
     result.sort(key=lambda group: (rank[group["priority"]], not group["current"],
                                    group["occurrences"][0]["repository"].casefold(),
                                    group["occurrences"][0]["file"], group["occurrences"][0]["startLine"]))
