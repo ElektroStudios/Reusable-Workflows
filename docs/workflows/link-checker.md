@@ -1,0 +1,32 @@
+# Link Checker
+
+[Repository overview](../../README.md) | [Workflow source](../../.github/workflows/link-checker.yml)
+
+A read-only audit of public HTTP and HTTPS links in the current default branch of every selected public repository. No caller workflows, PATs, passwords or modifications to application repositories are required.
+
+## Run the audit
+
+Open **Actions > Link Checker > Run workflow**. The scheduled scan runs every Wednesday at 04:47 UTC (05:47 CET / 06:47 CEST in mainland Spain). Scheduled runs use the defaults.
+
+| Input | Default | Description |
+| --- | --- | --- |
+| repository | empty | Check every selected public repository, or enter one repository name to check only that repository. Named selection overrides fork and archive filters. |
+| scope | all-markdown | Check all tracked Markdown documents (.md, .markdown, .mdown, .mkd). Choose readme-only to check only root README files. |
+| include-archived | true | Include archived repositories in the global scan. |
+| include-forks | true | Include owned public forks in the global scan. |
+
+## Read the report
+
+The run summary has a direct download link to the **link-checker-report** artifact. Extract its ZIP and open **REPORT.html**. Every selected repository is listed. Search by repository or URL, filter by scan status, and navigate 20 broken link locations per page. Each result links to the source Markdown block in the exact scanned commit. REPORT.json contains the same information for automation.
+
+A broken link is reported only when two separate GET requests both end with HTTP 404 or 410. Authentication failures, rate limits, DNS/TLS errors, timeouts, redirects that cannot be followed, and other HTTP responses are unverified, not broken. Their counts remain visible per repository, without a long list of uncertain URLs. A green run means the scan completed, not that every link is reachable; repository/file collection errors cause failure. Reports are retained for seven days.
+
+## Coverage and safety
+
+The checker uses a CommonMark parser, checks rendered HTTP(S) links and images (including reference links, raw HTML anchors/images and bare HTTP(S) URLs), and ignores fenced code, inline code and comments. Only the current default branch is inspected. Relative file links, URL fragments/anchors, non-Markdown documents, mailto links, and historical commits are outside this workflow's scope. Source line numbers refer to the Markdown block, not necessarily the exact inline character.
+
+The scanner shallow-clones public repositories without checking out or executing code. It deduplicates URLs across repositories before making network requests. Example domains, unsafe destinations, nonstandard ports, credential-bearing URLs and certain state-changing endpoints are excluded. DNS answers must be public, and each connection uses a validated IP address while retaining normal TLS hostname verification. Redirects are checked again. Requests have no authentication, cookies or referrer; requests are limited per host and stop for a host after HTTP 429. Displayed URLs omit query strings. The GitHub token is only used for repository discovery.
+
+Markdown files larger than 4 MiB or unreadable files are reported as incomplete, not silently counted as clean. The external request phase has a 60-minute budget; links not reached in that budget remain unverified. A host may return 404 to bots or intentionally hide private resources, so repeated 404/410 is evidence of a missing response from the runner, not proof that the URL is universally unavailable. Soft 404 pages returning 200 and client-side routes are not detected.
+
+The workflow uses a pinned Python Markdown parser and standard-library network checks, rather than a third-party JavaScript action. Checkout and artifact upload are pinned to Node.js 24 actions.
