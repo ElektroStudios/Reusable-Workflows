@@ -10,6 +10,7 @@ The repository is intended for general-purpose automation across projects, regar
 | --- | --- |
 | [Inno Setup Release](.github/workflows/inno-setup-release.yml) | Package prebuilt Windows applications, compile and test Inno Setup installers, generate distribution inventories and SBOMs, attest artifacts and prepare draft releases. [Documentation](docs/workflows/inno-setup-release.md) |
 | [Release Preflight](.github/workflows/release-preflight.yml) | Validate release metadata, changelog, installer sources and duplicate versions before compilation. [Documentation](docs/workflows/release-preflight.md) |
+| [Secret Scan](.github/workflows/secret-scan.yml) | Weekly and manual read-only Gitleaks audit across the account's public repositories; safe aggregate reports. [Documentation](docs/workflows/secret-scan.md) |
 
 The catalog lists implemented workflows only. Additional workflows can be introduced independently for continuous integration, testing, code quality, security, documentation, repository maintenance, deployment or other automation needs.
 
@@ -21,7 +22,7 @@ The catalog lists implemented workflows only. Additional workflows can be introd
 
 1. Select a workflow from the catalog.
 2. Read its documentation, including its inputs, permissions, prerequisites and outputs.
-3. Add a caller workflow to your project's `.github/workflows/` directory, using the corresponding example where available.
+3. For callable workflows, add a caller to your project's `.github/workflows/` directory, using the corresponding example where available. Account-wide workflows such as Secret Scan run directly from this repository.
 4. Configure the caller for your project and select the desired trigger.
 5. Reference the reusable workflow at a suitable Git ref and verify the resulting Actions run.
 
