@@ -4,7 +4,6 @@ import argparse
 import concurrent.futures
 import functools
 import json
-import html
 import hashlib
 import hmac
 import shutil
@@ -440,7 +439,7 @@ def write_report(output, mode, results, groups=None):
     lines.extend(["", "## What to do next", "",
                   "Download the **secret-audit** artifact, extract the outer ZIP, then open "
                   "**FINDINGS.7z** with 7-Zip using your report password. Open FINDINGS.html "
-                  "for grouped candidates, starting with specific credential patterns. Expand a group to see every file, line and commit.",
+                  "for all repositories, search and pagination, context-reviewed findings and exact file locations.",
                   "", "Counts below are raw occurrences, not distinct credentials. The encrypted report groups identical values. Findings are not confirmed active credentials. "
                   "Current and history counts can overlap; do not add them or subtract one from the other.",
                   "A successful run means the scan and encrypted report completed, not that no findings exist.",
@@ -469,12 +468,23 @@ def validate_password(password):
         raise ValueError("The GITLEAKS_REPORT_PASSWORD repository secret is missing or empty.")
 
 
+def render_html_report(document, groups):
+    """Render a self-contained offline dashboard with no executable user content."""
+    template = Path(__file__).with_name("secret-report.html").read_text(encoding="utf-8")
+    marker = "__AUDIT_DATA_JSON__"
+    if template.count(marker) != 1:
+        raise ValueError("Report template must contain exactly one data marker.")
+    # Escape script closing tags and HTML metacharacters, including hostile filenames.
+    payload = json.dumps({"summary": document, "groups": groups}, ensure_ascii=True)
+    payload = payload.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+    return template.replace(marker, payload)
+
+
 def encrypt_report(output, document, details, password, archiver):
     validate_password(password)
     # Plaintext remains inside a private temporary directory, never in the artifact directory.
     groups = group_findings(details)
     ordered = [item for group in groups for item in group["occurrences"]]
-    fields = ("repository", "scope", "file", "startLine", "endLine", "rule", "commit", "context")
     output = output.resolve()
     target = output / "FINDINGS.7z"
     staging = output / "FINDINGS.tmp.7z"
@@ -483,44 +493,7 @@ def encrypt_report(output, document, details, password, archiver):
             root = Path(directory)
             (root / "FINDINGS.json").write_text(json.dumps(
                 {"summary": document, "groups": groups, "findings": ordered}, indent=2) + "\n", encoding="utf-8")
-            headings = "".join(f"<th>{name}</th>" for name in
-                               ("Repository", "Scope", "File", "Start line", "End line", "Rule", "Commit", "Context"))
-            sections = []
-            categories = (("specific-pattern", "Review first: specific credential patterns"),
-                          ("generic", "Review if relevant: generic heuristics (often false positives)"),
-                          ("reviewed-fixture", "Known non-secret matches"))
-            for priority, title in categories:
-                selected = [group for group in groups if group["priority"] == priority]
-                sections.append(f"<h2>{title} ({len(selected)} distinct candidates)</h2>")
-                if not selected:
-                    sections.append("<p>None.</p>")
-                for group in selected:
-                    occurrences = group["occurrences"]
-                    first = occurrences[0]
-                    location = html.escape(f"{first['repository']} / {first['file']}:{first['startLine']}")
-                    rules = html.escape(", ".join(sorted({item["rule"] for item in occurrences})))
-                    scope = "Current code present" if group["current"] else "History only in scanned scopes"
-                    rows = ["<tr>" + "".join(f"<td>{html.escape(str(item[field]))}</td>" for field in fields)
-                            + "</tr>" for item in occurrences]
-                    sections.append(f"<details><summary>#{group['id']} | {scope} | {rules} | "
-                                    f"{len(occurrences)} occurrences | {location}</summary>"
-                                    f"<table><thead><tr>{headings}</tr></thead><tbody>"
-                                    + "".join(rows) + "</tbody></table></details>")
-            page = ("<!doctype html><html lang='en'><meta charset='utf-8'>"
-                    "<meta name='viewport' content='width=device-width, initial-scale=1'>"
-                    "<title>Gitleaks findings</title><style>body{font:15px system-ui;margin:24px;color:#172033}"
-                    "table{border-collapse:collapse;width:100%;margin:12px 0}td,th{border:1px solid #ccd2db;padding:8px;"
-                    "text-align:left;overflow-wrap:anywhere}th{background:#e8edf5}"
-                    "tr:nth-child(even){background:#f4f6fa}details{border:1px solid #ccd2db;padding:12px;margin:6px 0}"
-                    "summary{cursor:pointer;overflow-wrap:anywhere}"
-                    "</style><h1>Gitleaks findings</h1>"
-                    f"<p><strong>{len(groups)} distinct candidates</strong> across {len(ordered)} raw occurrences. "
-                    "Identical values are grouped even across commits and repositories. Review each group once.</p>"
-                    "<p>Specific patterns are a higher review priority, not verified active credentials. "
-                    "Generic matches are uncertain, not automatically safe. Only explicitly reviewed fixtures are marked harmless. "
-                    "No candidate values or grouping digests are retained in the report. "
-                    "Rotate confirmed exposed credentials. Expand any group for all locations.</p>"
-                    + "".join(sections) + "</html>")
+            page = render_html_report(document, groups)
             (root / "FINDINGS.html").write_text(page, encoding="utf-8")
             staging.unlink(missing_ok=True)
             # Do not print the password, command, filenames or scanner output.
