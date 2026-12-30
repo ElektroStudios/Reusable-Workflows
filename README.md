@@ -6,7 +6,7 @@ The repository is intended for general-purpose automation across projects, regar
 
 ## Workflow catalog
 
-| Workflow&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Description |
+| Workflow&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Description |
 | --- | --- |
 | [Inno Setup Release](.github/workflows/inno-setup-release.yml) | Package prebuilt Windows applications, compile Inno Setup installers and prepare draft GitHub releases. [Documentation](docs/workflows/inno-setup-release.md) |
 
