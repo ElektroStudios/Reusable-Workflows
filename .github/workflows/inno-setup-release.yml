@@ -12,9 +12,17 @@ on:
         required: true
         type: string
       executable:
-        description: Version-bearing executable or DLL path relative to the application artifact root.
+        description: Main executable or DLL path relative to the application artifact root.
         required: true
         type: string
+      release-version:
+        description: Explicit numeric version from the caller; omit to read the executable or DLL FileVersion.
+        type: string
+        default: ''
+      remove-dotnet-development-files:
+        description: Remove PDB symbols and compiler-generated .NET XML documentation from the staged application.
+        type: boolean
+        default: true
       asset-prefix:
         description: Release asset filename prefix, without version; spaces are allowed.
         required: true
@@ -70,19 +78,29 @@ jobs:
         with:
           name: ${{ inputs.artifact-name }}
           path: ${{ runner.temp }}/release-work/application
-      - name: Read application file version
+      - name: Determine release version
         id: version
         shell: pwsh
         env:
           EXE_PATH: ${{ inputs.executable }}
+          RELEASE_VERSION: ${{ inputs.release-version }}
         run: |
           $ErrorActionPreference = 'Stop'
           $app = Join-Path $env:RUNNER_TEMP 'release-work/application'
           $exe = Join-Path $app $env:EXE_PATH
           if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Executable not found: $exe" }
-          $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
-          if ([string]::IsNullOrWhiteSpace($info.FileVersion)) { throw 'Executable file version missing.' }
-          $version = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).$($info.FilePrivatePart)"
+          # Validate the main binary even when the caller provides its own version.
+          # Non-.NET applications may not contain a Windows version resource.
+          if (-not [string]::IsNullOrEmpty($env:RELEASE_VERSION)) {
+              if ($env:RELEASE_VERSION -cnotmatch '\A(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2,3}\z') {
+                  throw 'Invalid explicit release version. Expected three or four numeric components.'
+              }
+              $version = $env:RELEASE_VERSION
+          } else {
+              $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+              if ([string]::IsNullOrWhiteSpace($info.FileVersion)) { throw 'Executable file version missing. Supply release-version for binaries without version resources.' }
+              $version = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).$($info.FilePrivatePart)"
+          }
           "version=$version" >> $env:GITHUB_OUTPUT
       - name: Extract changelog and prepare installer sources
         id: prepare
@@ -96,6 +114,7 @@ jobs:
           ARCHIVE_NAME_FORMAT: ${{ inputs.archive-name-format }}
           SOURCE_ARCHIVE_NAME_FORMAT: ${{ inputs.source-archive-name-format }}
           REPLACE_APP_PAYLOAD: ${{ inputs.replace-app-payload }}
+          REMOVE_DOTNET_DEVELOPMENT_FILES: ${{ inputs.remove-dotnet-development-files }}
         run: |
           import hashlib
           import os
@@ -283,7 +302,11 @@ jobs:
               installer_name = format_filename(os.environ['INSTALLER_NAME_FORMAT'], stem, version, '.exe')
               archive_name = format_filename(os.environ['ARCHIVE_NAME_FORMAT'], stem, version, '.zip')
               source_archive_name = format_filename(os.environ['SOURCE_ARCHIVE_NAME_FORMAT'], stem, version, '.zip')
-              remove_development_files(app)
+              # Preserve already validated non-.NET distributions when cleanup is disabled.
+              if os.environ['REMOVE_DOTNET_DEVELOPMENT_FILES'].lower() == 'true':
+                  remove_development_files(app)
+              else:
+                  print('Skipped .NET development-file cleanup as requested.')
               replace_app_payload = os.environ['REPLACE_APP_PAYLOAD'].lower() == 'true'
               script = prepare_archive(workspace / os.environ['INSTALLER_ARCHIVE'], source, app, version,
                                        preparation / source_archive_name, replace_app_payload)
