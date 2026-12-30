@@ -11,12 +11,12 @@ on:
         type: string
         default: ''
       scope:
-        description: 'all-markdown: check every tracked Markdown file. readme-only: check only README files in the repository root.'
+        description: 'readme-only (recommended): check root README files in every selected repository. all-markdown: also check all nested Markdown documentation; may contain hundreds of thousands of links.'
         type: choice
         options:
-          - all-markdown
           - readme-only
-        default: all-markdown
+          - all-markdown
+        default: readme-only
       include-archived:
         description: Include archived repositories when checking all repositories
         type: boolean
@@ -54,7 +54,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           OWNER: ${{ github.repository_owner }}
           REPOSITORY: ${{ inputs.repository }}
-          SCOPE: ${{ inputs.scope || 'all-markdown' }}
+          SCOPE: ${{ inputs.scope || 'readme-only' }}
           INCLUDE_ARCHIVED: ${{ github.event_name == 'schedule' && 'true' || format('{0}', inputs.include-archived) }}
           INCLUDE_FORKS: ${{ github.event_name == 'schedule' && 'true' || format('{0}', inputs.include-forks) }}
         run: |
