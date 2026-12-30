@@ -16,6 +16,9 @@ SPEC = importlib.util.spec_from_file_location("secret_scan", SCRIPT)
 SCAN = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SCAN)
 
+ENTRY = {"name": "Repo", "archived": False, "fork": False}
+PASSWORD = "Synthetic-Report-Fixture-Password-Not-For-Production"
+
 
 class SecretScanTests(unittest.TestCase):
     def test_discovery_paginates_and_excludes_private_and_other_owners(self):
@@ -33,61 +36,78 @@ class SecretScanTests(unittest.TestCase):
         self.assertEqual(len(repositories), 102)
         self.assertEqual(len(SCAN.select(repositories, "", True, False)), 101)
         self.assertEqual(len(SCAN.select(repositories, "", False, False)), 100)
-        self.assertEqual(SCAN.select(repositories, "archived", True, False)[0]["name"], "Archived")
+        self.assertEqual(len(SCAN.select(repositories, "", True, True)), 102)
+        self.assertEqual(SCAN.select(repositories, "archived", False, False)[0]["name"], "Archived")
+        self.assertEqual(SCAN.select(repositories, "fork", False, False)[0]["name"], "Fork")
 
     def test_invalid_or_unavailable_repository_fails(self):
         for name in ("../secret", "Owner/Repo", "Private"):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 SCAN.select([], name, True, True)
 
-    def test_child_process_does_not_inherit_discovery_token(self):
+    def test_child_process_does_not_inherit_discovery_or_report_credentials(self):
         with patch.dict(os.environ, {"GH_TOKEN": "fixture", "GITHUB_TOKEN": "fixture",
-                                     "GITLEAKS_CONFIG": "fixture"}):
+                                     "REPORT_PASSWORD": PASSWORD, "GITLEAKS_CONFIG": "fixture"}):
             environment = SCAN.child_environment()
-        self.assertNotIn("GH_TOKEN", environment)
-        self.assertNotIn("GITHUB_TOKEN", environment)
-        self.assertNotIn("GITLEAKS_CONFIG", environment)
+        for key in ("GH_TOKEN", "GITHUB_TOKEN", "REPORT_PASSWORD", "GITLEAKS_CONFIG"):
+            self.assertNotIn(key, environment)
         self.assertEqual(environment["GIT_TERMINAL_PROMPT"], "0")
 
-    def test_public_reports_distinguish_pending_error_and_findings(self):
+    def test_public_summary_distinguishes_scopes_errors_and_pending(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
-            results = [
-                {"repository": "Example/A", "status": "clean", "findings": 0},
-                {"repository": "Example/B", "status": "findings", "findings": 2},
-                {"repository": "Example/C", "status": "error", "findings": None,
-                 "error": "scanner-failed"},
-                {"repository": "Example/D", "status": "pending", "findings": None},
-            ]
-            report = SCAN.write_report(output, "history", results)
-            self.assertEqual(report["findings"], 2)
-            self.assertEqual(report["counts"]["error"], 1)
-            self.assertEqual(report["counts"]["pending"], 1)
+            results = [SCAN.new_result("Example", dict(ENTRY, name=name), "both")
+                       for name in ("A", "B", "C", "D")]
+            results[0]["scans"]["current"] = SCAN.status("clean", 0)
+            results[0]["scans"]["history"] = SCAN.status("findings", 4)
+            results[1]["scans"]["current"] = SCAN.status("findings", 2)
+            results[1]["scans"]["history"] = SCAN.status("findings", 3)
+            results[2]["scans"]["current"] = SCAN.status("error", error="scanner-failed")
+            report = SCAN.write_report(output, "both", results)
+            self.assertEqual(report["findings"], {"current": 2, "history": 7})
+            self.assertEqual(report["counts"]["current"]["error"], 1)
+            self.assertEqual(report["counts"]["history"]["pending"], 2)
             self.assertEqual(set(path.name for path in output.iterdir()),
                              {"SUMMARY.json", "SUMMARY.md"})
+            self.assertIn("FINDINGS.7z", (output / "SUMMARY.md").read_text())
 
-    def test_raw_findings_are_discarded(self):
+    def test_raw_findings_are_discarded_and_only_location_fields_retained(self):
         def fake_process(arguments, directory, timeout):
             if arguments[0] == "git":
                 return 0
             report = Path(arguments[arguments.index("--report-path") + 1])
-            report.write_text(json.dumps([{"Secret": "fixture-value",
-                                           "File": "fixture-location"}]), encoding="utf-8")
+            report.write_text(json.dumps([{"Secret": "fixture-secret-value",
+                                           "Match": "fixture-matched-text",
+                                           "Message": "fixture-commit-message",
+                                           "File": "config.txt", "StartLine": 7,
+                                           "EndLine": 7, "RuleID": "generic-api-key",
+                                           "Commit": "a" * 40}]), encoding="utf-8")
             return SCAN.FINDINGS_EXIT
 
         with patch.object(SCAN, "run_quiet", side_effect=fake_process):
-            result = SCAN.scan_repository("Example", {"name": "Repo", "archived": False,
-                                                       "fork": False}, "history", "/fake/scanner")
-        self.assertEqual(result["status"], "findings")
-        self.assertEqual(result["findings"], 1)
-        self.assertNotIn("fixture", json.dumps(result))
+            result, details = SCAN.scan_repository("Example", ENTRY, "both", "/fake/scanner")
+        self.assertEqual(result["scans"]["current"], SCAN.status("findings", 1))
+        self.assertEqual(result["scans"]["history"], SCAN.status("findings", 1))
+        self.assertEqual(len(details), 2)
+        self.assertEqual(details[0]["file"], "config.txt")
+        self.assertEqual(details[0]["startLine"], 7)
+        self.assertNotIn("fixture", json.dumps(details))
+        self.assertNotIn("config.txt", json.dumps(result))
 
     def test_scanner_errors_are_not_reported_as_clean(self):
         with patch.object(SCAN, "run_quiet", side_effect=[0, 0, 2]):
-            result = SCAN.scan_repository("Example", {"name": "Repo", "archived": False,
-                                                       "fork": False}, "history", "/fake/scanner")
-        self.assertEqual(result["status"], "error")
-        self.assertIsNone(result["findings"])
+            result, details = SCAN.scan_repository("Example", ENTRY, "history", "/fake/scanner")
+        self.assertEqual(result["scans"]["history"]["status"], "error")
+        self.assertIsNone(result["scans"]["history"]["findings"])
+        self.assertEqual(details, [])
+
+    def test_invalid_password_fails_without_writing_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            for value in ("", "short", "a" * 23, " " * 32):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    SCAN.encrypt_report(output, {}, [], value, "/fake/archiver")
+            self.assertEqual(list(output.iterdir()), [])
 
     @unittest.skipUnless(os.environ.get("TEST_GITLEAKS"), "Real CLI integration test is opt-in.")
     def test_real_scanner_detects_history_but_not_clean_current_snapshot(self):
@@ -105,7 +125,6 @@ class SecretScanTests(unittest.TestCase):
             git("init", "-b", "main")
             git("config", "user.name", "Fixture")
             git("config", "user.email", "fixture@example.invalid")
-            # Deliberately synthetic generic secret; never use a real credential in fixtures.
             (source / "config.txt").write_text(
                 'api_key = "' + "aZ9v" + "B2rQ7sX4mN8cT1kP6wE3jH5u" + '"\n', encoding="utf-8")
             git("add", ".")
@@ -117,19 +136,44 @@ class SecretScanTests(unittest.TestCase):
             original = SCAN.run_quiet
 
             def local_clone(arguments, working_directory, timeout):
-                arguments = list(arguments)
-                for index, value in enumerate(arguments):
-                    if value == "https://github.com/Example/Repo.git":
-                        arguments[index] = source.as_uri()
+                arguments = [source.as_uri() if value == "https://github.com/Example/Repo.git"
+                             else value for value in arguments]
                 return original(arguments, working_directory, timeout)
 
-            entry = {"name": "Repo", "archived": False, "fork": False}
             with patch.object(SCAN, "run_quiet", side_effect=local_clone):
-                history = SCAN.scan_repository("Example", entry, "history", scanner)
-                current = SCAN.scan_repository("Example", entry, "current", scanner)
-            self.assertEqual(history["status"], "findings", history)
-            self.assertGreater(history["findings"], 0)
-            self.assertEqual(current["status"], "clean", current)
+                result, details = SCAN.scan_repository("Example", ENTRY, "both", scanner)
+            self.assertEqual(result["scans"]["history"]["status"], "findings", result)
+            self.assertGreater(result["scans"]["history"]["findings"], 0)
+            self.assertEqual(result["scans"]["current"], SCAN.status("clean", 0))
+            self.assertTrue(all(item["scope"] == "history" for item in details))
+            self.assertTrue(all(item["file"] == "config.txt" for item in details))
+
+    @unittest.skipUnless(os.environ.get("TEST_GITLEAKS"), "Real CLI integration test is opt-in.")
+    def test_encrypted_report_can_only_be_opened_with_password(self):
+        archiver = shutil.which("7z") or shutil.which("7zz")
+        self.assertIsNotNone(archiver)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "artifact"
+            document = SCAN.write_report(output, "both", [SCAN.new_result("Example", ENTRY, "both")])
+            details = [{"repository": "Example/Repo", "scope": "current",
+                        "file": "<script>alert(1)</script>", "startLine": 42, "endLine": 43,
+                        "rule": "generic-api-key", "commit": "a" * 40}]
+            SCAN.encrypt_report(output, document, details, PASSWORD, archiver)
+            archive = output / "FINDINGS.7z"
+            self.assertEqual(set(path.name for path in output.iterdir()),
+                             {"SUMMARY.json", "SUMMARY.md", "FINDINGS.7z"})
+            self.assertNotIn(b"<script>alert(1)</script>", archive.read_bytes())
+            self.assertNotIn("generic-api-key", (output / "SUMMARY.json").read_text())
+            self.assertNotEqual(SCAN.run_quiet([archiver, "t", "-pWRONG", str(archive)], root, 120), 0)
+            extracted = root / "extracted"
+            self.assertEqual(SCAN.run_quiet([archiver, "x", f"-p{PASSWORD}",
+                                            f"-o{extracted}", "-y", str(archive)], root, 120), 0)
+            restored = json.loads((extracted / "FINDINGS.json").read_text())
+            self.assertEqual(restored["findings"], details)
+            page = (extracted / "FINDINGS.html").read_text()
+            self.assertIn("&lt;script&gt;", page)
+            self.assertNotIn("<script>", page)
 
 
 if __name__ == "__main__":
