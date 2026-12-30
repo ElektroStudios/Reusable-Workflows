@@ -308,6 +308,10 @@ jobs:
               expected = os.environ['EXPECTED_VERSION']
               require(not expected or normalized_version(expected) == version, f'Built version {version} does not match preflight version {expected}.')
               notes = changelog_section((workspace / os.environ['CHANGELOG_PATH']).read_text(encoding='utf-8-sig'), version)
+              notes = notes.rstrip() + '\n\n' + (
+                  '> **Antivirus notice:** VirusTotal reports are shared for transparency whenever available. If any antivirus detections are reported, they are false positives. '
+                  'If you are unsure, simply do not download or run the file.\n'
+              )
               (work / 'release-notes.md').write_text(notes, encoding='utf-8')
               stem = os.environ['ASSET_PREFIX']
               validate_filename(stem, 'asset prefix')
