@@ -519,9 +519,35 @@ jobs:
           Copy-Item -LiteralPath $documents[0].FullName -Destination (Join-Path $metadata 'SBOM.spdx.json')
           'Generated SPDX SBOM (distribution files and detected source dependencies).' >> $env:GITHUB_STEP_SUMMARY
 
+      - name: Check VirusTotal upload sizes
+        id: vt_size
+        if: steps.vt_config.outputs.enabled == 'true'
+        shell: python
+        env:
+          INSTALLER_NAME: ${{ steps.prepare.outputs.installer-name }}
+          ARCHIVE_NAME: ${{ steps.prepare.outputs.archive-name }}
+        run: |
+          import os
+          from pathlib import Path
+
+          # Use a conservative decimal interpretation of the documented 650 MB limit.
+          max_bytes = 650_000_000
+          assets = Path(os.environ['RUNNER_TEMP']) / 'release-work' / 'assets'
+          with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as output:
+              for kind in ('installer', 'archive'):
+                  name = os.environ[f'{kind.upper()}_NAME']
+                  path = assets / name
+                  if not path.is_file():
+                      raise FileNotFoundError(f'Distribution file missing: {name}')
+                  size = path.stat().st_size
+                  allowed = size <= max_bytes
+                  print(f'{kind}_allowed={str(allowed).lower()}', file=output)
+                  print(f'{kind}_bytes={size}', file=output)
+                  if not allowed:
+                      print(f'::warning::VirusTotal upload skipped for {name}: {size} bytes exceeds the 650 MB upload limit.')
       - name: Scan installer with VirusTotal
         id: vt_installer
-        if: steps.vt_config.outputs.enabled == 'true'
+        if: steps.vt_size.outputs.installer_allowed == 'true'
         continue-on-error: true
         timeout-minutes: 15
         uses: crazy-max/ghaction-virustotal@e338d7743af4267f083fbdbe7e7989b67479629b
@@ -533,12 +559,12 @@ jobs:
           summary: false
           files: ${{ runner.temp }}/release-work/assets/${{ steps.prepare.outputs.installer-name }}
       - name: Respect VirusTotal API request limit
-        if: steps.vt_config.outputs.enabled == 'true'
+        if: steps.vt_size.outputs.installer_allowed == 'true' && steps.vt_size.outputs.archive_allowed == 'true'
         shell: pwsh
         run: Start-Sleep -Seconds 60
       - name: Scan portable archive with VirusTotal
         id: vt_archive
-        if: steps.vt_config.outputs.enabled == 'true'
+        if: steps.vt_size.outputs.archive_allowed == 'true'
         continue-on-error: true
         timeout-minutes: 15
         uses: crazy-max/ghaction-virustotal@e338d7743af4267f083fbdbe7e7989b67479629b
@@ -557,6 +583,10 @@ jobs:
           VT_ARCHIVE_ANALYSIS: ${{ steps.vt_archive.outputs.analysis }}
           VT_INSTALLER_OUTCOME: ${{ steps.vt_installer.outcome }}
           VT_ARCHIVE_OUTCOME: ${{ steps.vt_archive.outcome }}
+          VT_INSTALLER_ALLOWED: ${{ steps.vt_size.outputs.installer_allowed }}
+          VT_ARCHIVE_ALLOWED: ${{ steps.vt_size.outputs.archive_allowed }}
+          VT_INSTALLER_BYTES: ${{ steps.vt_size.outputs.installer_bytes }}
+          VT_ARCHIVE_BYTES: ${{ steps.vt_size.outputs.archive_bytes }}
           INSTALLER_NAME: ${{ steps.prepare.outputs.installer-name }}
           ARCHIVE_NAME: ${{ steps.prepare.outputs.archive-name }}
         run: |
@@ -587,25 +617,36 @@ jobs:
                   lines.append('*VirusTotal reports are unavailable because automated scanning was not configured for this build.*')
               else:
                   reports = []
-                  incomplete = False
+                  oversized = []
+                  failed = False
                   for kind, name in (('INSTALLER', os.environ['INSTALLER_NAME']),
                                      ('ARCHIVE', os.environ['ARCHIVE_NAME'])):
+                      if os.environ[f'VT_{kind}_ALLOWED'] == 'false':
+                          size = int(os.environ[f'VT_{kind}_BYTES'])
+                          oversized.append((name, size))
+                          continue
                       outcome = os.environ[f'VT_{kind}_OUTCOME']
                       url = report_url(os.environ[f'VT_{kind}_ANALYSIS'], name)
                       if url is not None:
                           reports.append((name, url))
                       if outcome != 'success' or url is None:
-                          incomplete = True
+                          failed = True
                           print(f'::warning::VirusTotal scan did not complete successfully for {name} (outcome: {outcome}).')
-                  if not incomplete:
+                  if not oversized and not failed:
                       lines.extend(['| File | Report |', '|---|---|'])
                       lines.extend(f'| **{name}** | 🔗 [View report](<{url}>) |' for name, url in reports)
-                  elif reports:
-                      lines.append('*The automated GitHub Actions scan could not be completed successfully. Available VirusTotal reports are shared below.*')
-                      lines.append('')
-                      lines.extend(f'- **{name}**: 🔗 [View report](<{url}>)' for name, url in reports)
                   else:
-                      lines.append('*VirusTotal reports are currently unavailable because the automated GitHub Actions scan could not be completed successfully.*')
+                      if oversized:
+                          lines.append("*VirusTotal reports are unavailable for the following files because they exceed VirusTotal's maximum upload size of 650 MB per file.*")
+                          lines.append('')
+                          lines.extend(f'- **{name}** ({size:,} bytes)' for name, size in oversized)
+                      if failed:
+                          if lines:
+                              lines.append('')
+                          lines.append('*Some VirusTotal reports are unavailable because the automated GitHub Actions scan could not be completed successfully.*' if oversized or reports else '*VirusTotal reports are currently unavailable because the automated GitHub Actions scan could not be completed successfully.*')
+                      if reports:
+                          lines.extend(['', '*Available VirusTotal reports:*', ''])
+                          lines.extend(f'- **{name}**: 🔗 [View report](<{url}>)' for name, url in reports)
 
               notes_path = Path(os.environ['RUNNER_TEMP']) / 'release-work' / 'release-notes.md'
               notes = notes_path.read_text(encoding='utf-8').rstrip()
