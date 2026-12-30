@@ -79,19 +79,19 @@ Using the example caller, open **Actions → Publish Release → Run workflow** 
 4. Extract and validate the installer source archive. Update the main ISS version while preserving its encoding and line endings, synchronize the corresponding ISS under `{tmp}` byte for byte, and create an updated source ZIP without application binaries. When `replace-app-payload` is enabled, discard the original `{app}` contents before extracting or repacking; the caller must explicitly supply any supplementary files it needs.
 5. Populate `{app}` with the filtered application files, create the application ZIP, and compile the installer with Inno Setup.
 6. Generate SHA-256 checksums, upload the release preview and add its download URL to the job summary.
-7. In draft mode only, create a draft release from the generated files and version-specific notes.
+7. In draft mode only, create a draft release containing exactly two uploaded assets: the installer and the application ZIP. Use the version-specific notes as the release description. Installer sources and checksums remain in the Actions preview only.
 
 ## Generated files
 
-| File | Purpose |
-| --- | --- |
-| `PREFIX.VERSION.setup.exe` | Compiled Inno Setup installer. |
-| `PREFIX.VERSION.zip` | Application binaries and dependencies without an installer; always generated. |
-| `PREFIX.VERSION.inno-source.zip` | Updated installer sources, including both synchronized ISS copies. |
-| `SHA256SUMS.txt` | SHA-256 checksums of the generated distribution files. |
-| `release-notes.md` | Version-specific changelog excerpt; included in the preview and used as the draft release description. |
+| Path inside the preview artifact | Purpose | Attached to draft release |
+| --- | --- | --- |
+| `assets/PREFIX.VERSION.setup.exe` | Compiled Inno Setup installer. | Yes |
+| `assets/PREFIX.VERSION.zip` | Application binaries and dependencies; always generated. | Yes |
+| `preparation/PREFIX.VERSION.inno-source.zip` | Updated installer sources, including both synchronized ISS copies. | No |
+| `SHA256SUMS.txt` | SHA-256 checksums, using paths relative to the extracted preview. | No |
+| `release-notes.md` | Version-specific changelog excerpt, used as the release description. | No |
 
-The preview artifact is named `release-preview-VERSION` and is retained for seven days. The source ZIP tracked by the caller is left unchanged.
+The preview artifact is named `release-preview-VERSION` and is retained for seven days. The source ZIP tracked by the caller is left unchanged. Only the two files in `assets/` are attached to a draft release. GitHub may also display its automatically generated repository source archives; those are not uploaded by this workflow.
 
 ## Failure behavior and limitations
 

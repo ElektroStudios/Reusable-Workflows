@@ -38,6 +38,7 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.prepare.outputs.version }}
+      asset-base: ${{ steps.prepare.outputs.base }}
     steps:
       - name: Check publication mode
         shell: pwsh
@@ -237,6 +238,9 @@ jobs:
               source = work / 'installer'
               assets = work / 'assets'
               assets.mkdir()
+              # Keep development files separate from the public release assets.
+              preparation = work / 'preparation'
+              preparation.mkdir()
               version = normalized_version(os.environ['FILE_VERSION'])
               notes = changelog_section((workspace / os.environ['CHANGELOG_PATH']).read_text(encoding='utf-8-sig'), version)
               (work / 'release-notes.md').write_text(notes, encoding='utf-8')
@@ -246,7 +250,7 @@ jobs:
               remove_development_files(app)
               replace_app_payload = os.environ['REPLACE_APP_PAYLOAD'].lower() == 'true'
               script = prepare_archive(workspace / os.environ['INSTALLER_ARCHIVE'], source, app, version,
-                                       assets / f'{base}.inno-source.zip', replace_app_payload)
+                                       preparation / f'{base}.inno-source.zip', replace_app_payload)
               write_application_zip(app, assets / f'{base}.zip')
               with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
                   print(f'version={version}', f'script={script}', f'base={base}', sep='\n', file=output)
@@ -281,11 +285,16 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $work = Join-Path $env:RUNNER_TEMP 'release-work'
           $assets = Join-Path $work 'assets'
-          $lines = @(Get-ChildItem -LiteralPath $assets -File | Sort-Object Name | ForEach-Object {
+          # Record checksums for both public binaries and the internal source archive.
+          # Paths are relative to the extracted preview archive.
+          $preparation = Join-Path $work 'preparation'
+          $files = @(Get-ChildItem -LiteralPath $assets, $preparation -File | Sort-Object FullName)
+          $lines = @($files | ForEach-Object {
               $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-              "$hash  $($_.Name)"
+              $relative = [System.IO.Path]::GetRelativePath($work, $_.FullName).Replace('\', '/')
+              "$hash  $relative"
           })
-          Set-Content -LiteralPath (Join-Path $assets 'SHA256SUMS.txt') -Value $lines -Encoding utf8NoBOM
+          Set-Content -LiteralPath (Join-Path $work 'SHA256SUMS.txt') -Value $lines -Encoding utf8NoBOM
           "## Release $env:VERSION" >> $env:GITHUB_STEP_SUMMARY
           "Source commit: $env:GITHUB_SHA" >> $env:GITHUB_STEP_SUMMARY
           Get-Content -LiteralPath (Join-Path $work 'release-notes.md') -Raw >> $env:GITHUB_STEP_SUMMARY
@@ -296,6 +305,8 @@ jobs:
           name: release-preview-${{ steps.prepare.outputs.version }}
           path: |
             ${{ runner.temp }}/release-work/assets/
+            ${{ runner.temp }}/release-work/preparation/
+            ${{ runner.temp }}/release-work/SHA256SUMS.txt
             ${{ runner.temp }}/release-work/release-notes.md
           if-no-files-found: error
           retention-days: 7
@@ -334,6 +345,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.prepare.outputs.version }}
+          ASSET_BASE: ${{ needs.prepare.outputs.asset-base }}
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = "v$env:VERSION"
@@ -347,7 +359,20 @@ jobs:
           $preview = Join-Path $env:RUNNER_TEMP 'release-preview'
           $notes = Join-Path $preview 'release-notes.md'
           if (-not (Test-Path -LiteralPath $notes -PathType Leaf)) { throw 'Release notes not found.' }
-          $assets = @(Get-ChildItem -LiteralPath (Join-Path $preview 'assets') -File | ForEach-Object { $_.FullName })
-          if ($assets.Count -ne 4) { throw 'Expected exactly four release assets.' }
+          # Publish only the two explicitly allowed distribution files.
+          # Never attach installer sources, checksums or release-notes.md.
+          $assetDirectory = Join-Path $preview 'assets'
+          $assets = @(
+              (Join-Path $assetDirectory "$env:ASSET_BASE.setup.exe")
+              (Join-Path $assetDirectory "$env:ASSET_BASE.zip")
+          )
+          foreach ($asset in $assets) {
+              if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) {
+                  throw "Required release asset missing: $asset"
+              }
+          }
+          if (@(Get-ChildItem -LiteralPath $assetDirectory -Force).Count -ne 2) {
+              throw 'Expected exactly two public release assets.'
+          }
           & gh release create $tag @assets --repo $repo --draft --target $env:GITHUB_SHA --title $env:VERSION --notes-file $notes
           if ($LASTEXITCODE -ne 0) { throw 'Draft creation failed. Inspect Releases for an incomplete draft before retrying.' }
