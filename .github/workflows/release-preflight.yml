@@ -12,6 +12,14 @@ on:
       executable:
         required: true
         type: string
+      version-source:
+        description: Optional repository-relative Python source with a literal version assignment.
+        type: string
+        default: ''
+      version-variable:
+        description: Python version variable name when version-source is supplied.
+        type: string
+        default: APP_VERSION
       replace-app-payload:
         type: boolean
         default: false
@@ -47,9 +55,12 @@ jobs:
           INSTALLER_ARCHIVE: ${{ inputs.installer-archive }}
           CHANGELOG_PATH: ${{ inputs.changelog-path }}
           EXECUTABLE: ${{ inputs.executable }}
+          VERSION_SOURCE: ${{ inputs.version-source }}
+          VERSION_VARIABLE: ${{ inputs.version-variable }}
           REPLACE_APP_PAYLOAD: ${{ inputs.replace-app-payload }}
           MODE: ${{ inputs.mode }}
         run: |
+          import ast
           import json
           import os
           import re
@@ -143,15 +154,35 @@ jobs:
               raise ValueError('No numeric release heading found in changelog.')
 
 
+          def resolve_repository_file(workspace, value):
+              # Match the Windows caller's case-insensitive filesystem semantics on Linux.
+              relative = PurePosixPath(value.replace('\\', '/'))
+              require(relative.parts and not relative.is_absolute() and '..' not in relative.parts and ':' not in value,
+                      f'Expected a repository-relative path: {value}')
+              path = workspace
+              for part in relative.parts:
+                  require(path.is_dir(), f'Repository path not found: {value}')
+                  matches = [child for child in path.iterdir() if child.name.casefold() == part.casefold()]
+                  require(len(matches) == 1, f'Missing or ambiguous repository path: {value}')
+                  path = matches[0]
+              require(path.is_file() and path.resolve().is_relative_to(workspace.resolve()), f'Invalid repository file: {value}')
+              return path
+
+
           def literal_source_version(workspace, executable):
-              # Only use unambiguous literal file-version metadata from the matching project.
+              # Read explicitly configured source metadata without importing or executing code.
+              source_path = os.environ.get('VERSION_SOURCE', '')
+              if source_path:
+                  path = resolve_repository_file(workspace, source_path)
+                  tree = ast.parse(path.read_text(encoding='utf-8-sig'))
+                  name = os.environ['VERSION_VARIABLE']
+                  values = [node.value for node in tree.body if isinstance(node, ast.Assign)
+                            and any(isinstance(target, ast.Name) and target.id == name for target in node.targets)]
+                  require(len(values) == 1 and isinstance(values[0], ast.Constant) and isinstance(values[0].value, str),
+                          f'Expected exactly one literal string assignment for {name} in {source_path}.')
+                  return normalized_version(values[0].value)
+              # Only use unambiguous literal file-version metadata from the matching .NET project.
               # Imported/conditional/generated metadata is checked against the built binary later.
-              if executable.casefold() == 'audiosimilaritygrouper.exe':
-                  path = workspace / 'src/audio_similarity_grouper/__init__.py'
-                  if path.is_file():
-                      matches = re.findall(r'(?m)^\s*__version__\s*=\s*["\x27]([0-9.]+)["\x27]', path.read_text(encoding='utf-8-sig'))
-                      if len(matches) == 1:
-                          return normalized_version(matches[0])
               stem = PurePosixPath(executable.replace('\\', '/')).stem.casefold()
               source = workspace / 'Source'
               candidates = []
@@ -235,8 +266,8 @@ jobs:
           def main():
               workspace = Path(os.environ['GITHUB_WORKSPACE'])
               require(os.environ['MODE'] in ('build-only', 'draft'), 'Invalid publication mode.')
-              changelog = workspace / os.environ['CHANGELOG_PATH']
-              installer = workspace / os.environ['INSTALLER_ARCHIVE']
+              changelog = resolve_repository_file(workspace, os.environ['CHANGELOG_PATH'])
+              installer = resolve_repository_file(workspace, os.environ['INSTALLER_ARCHIVE'])
               require(changelog.is_file(), f'Changelog not found: {changelog}')
               require(installer.is_file(), f'Installer source archive not found: {installer}')
               text = changelog.read_text(encoding='utf-8-sig')
