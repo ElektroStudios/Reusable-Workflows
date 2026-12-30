@@ -384,9 +384,9 @@ def collect_repositories(owner, entries, scope, heartbeat=10):
     return sorted(rows, key=lambda row: row["repository"].casefold()), locations
 
 
-def check_urls(urls, checker=check_url, workers=24, per_host=2, budget=3600, heartbeat=10, emit=None):
+def check_urls(urls, checker=check_url, workers=24, per_host=2, heartbeat=10, emit=None):
     """Schedule different hosts fairly, keep requests bounded, and report real progress."""
-    if workers < 1 or per_host < 1 or heartbeat <= 0 or budget < 0:
+    if workers < 1 or per_host < 1 or heartbeat <= 0:
         raise ValueError("Invalid link-check scheduler limits.")
     if emit is None:
         emit = lambda message: print(message, flush=True)
@@ -397,7 +397,6 @@ def check_urls(urls, checker=check_url, workers=24, per_host=2, budget=3600, hea
     total = sum(map(len, queues.values()))
     results, counts, active = {}, Counter(), Counter()
     started = time.monotonic()
-    deadline = started + budget
     last_log = started
     pending = {}
     emit(f"Phase 2/2: checking {total} unique URLs across {len(hosts)} hosts.")
@@ -414,29 +413,28 @@ def check_urls(urls, checker=check_url, workers=24, per_host=2, budget=3600, hea
         while hosts or pending:
             # At most two outstanding checks per initial host, distributed round-robin.
             # The existing request gate also limits redirected destinations.
-            if time.monotonic() < deadline:
-                for _ in range(len(hosts)):
-                    if len(pending) >= workers:
-                        break
-                    host = hosts.popleft()
-                    reason = blocked_host_reason(host)
-                    if reason:
-                        remaining = queues[host]
-                        number = len(remaining)
-                        for url in remaining:
-                            results[url] = ("deferred", reason)
-                        counts["deferred"] += number
-                        remaining.clear()
-                        emit(f"Host suspended: {host} | {number} URLs not checked | {reason}")
-                        continue
-                    if active[host] < per_host:
-                        url = queues[host].popleft()
-                        pending[executor.submit(checker, url)] = (host, url)
-                        active[host] += 1
-                    if queues[host]:
-                        hosts.append(host)
+            for _ in range(len(hosts)):
+                if len(pending) >= workers:
+                    break
+                host = hosts.popleft()
+                reason = blocked_host_reason(host)
+                if reason:
+                    remaining = queues[host]
+                    number = len(remaining)
+                    for url in remaining:
+                        results[url] = ("deferred", reason)
+                    counts["deferred"] += number
+                    remaining.clear()
+                    emit(f"Host suspended: {host} | {number} URLs not checked | {reason}")
+                    continue
+                if active[host] < per_host:
+                    url = queues[host].popleft()
+                    pending[executor.submit(checker, url)] = (host, url)
+                    active[host] += 1
+                if queues[host]:
+                    hosts.append(host)
             if not pending:
-                if not hosts or time.monotonic() >= deadline:
+                if not hosts:
                     break
                 continue
             done, _ = concurrent.futures.wait(pending, timeout=heartbeat,
@@ -451,9 +449,6 @@ def check_urls(urls, checker=check_url, workers=24, per_host=2, budget=3600, hea
             if now - last_log >= heartbeat:
                 progress()
                 last_log = now
-            if time.monotonic() >= deadline and hosts:
-                hosts.clear()
-                emit("Link-check time budget reached. Unstarted URLs will be reported as not checked; finishing active requests.")
     progress()
     return results
 
@@ -469,7 +464,7 @@ def build_report(rows, locations, results):
     for row in rows:
         counts = Counter()
         for url, path, line in locations[row["repository"]]:
-            state, reason = results.get(url, ("deferred", "Check did not start before time budget")) if url else ("skipped", "Example or unsafe URL")
+            state, reason = results.get(url, ("deferred", "Check did not start")) if url else ("skipped", "Example or unsafe URL")
             counts["notChecked" if state == "deferred" else state] += 1
             if state == "broken":
                 issues.append({"repository": row["repository"], "commit": row["commit"], "file": path,
@@ -483,7 +478,16 @@ def build_report(rows, locations, results):
     return {"schemaVersion": 3, "repositories": rows, "totals": dict(summary),
             "uniqueUrlsDiscovered": len(discovered), "uniqueUrlsChecked": len(completed),
             "uniqueUrlsSkipped": len(skipped),
-            "uniqueUrlsNotChecked": len(discovered.difference(completed, skipped)), "issues": issues}
+            "uniqueUrlsNotChecked": len(discovered.difference(completed, skipped)),
+            "uniqueUrlsUnscheduled": len(discovered.difference(results)), "issues": issues}
+
+
+def report_exit_code(document):
+    """Fail on collection or scheduler errors, not on external host restrictions."""
+    if document["uniqueUrlsUnscheduled"] or any(
+            row["error"] or row["skippedDocuments"] for row in document["repositories"]):
+        return 2
+    return 0
 
 
 def render_report(output, document):
@@ -496,12 +500,15 @@ def render_report(output, document):
     totals = document["totals"]
     incomplete = [r for r in rows if r["error"] or r["skippedDocuments"]]
     affected = [r for r in rows if r["counts"]["broken"]]
-    lines = ["# Documentation link check", "",
+    status = ("Incomplete: repository collection or scheduler error" if report_exit_code(document) else
+              "Completed with unchecked URLs due to external restrictions" if document["uniqueUrlsNotChecked"] else
+              "Completed")
+    lines = ["# Documentation link check", "", f"**Run status: {status}**", "",
              f"- Repositories selected: **{len(rows)}**",
              f"- Repositories with repeated HTTP 404/410: **{len(affected)}**",
              f"- Broken link locations: **{totals.get('broken', 0)}**",
              f"- Unique URLs checked: **{document['uniqueUrlsChecked']} / {document['uniqueUrlsDiscovered']}**",
-             f"- Unique URLs not checked (host suspended or time budget reached): **{document['uniqueUrlsNotChecked']}**",
+             f"- Unique URLs not checked (host suspended or check not started): **{document['uniqueUrlsNotChecked']}**",
              f"- Unique URLs skipped by destination safety checks: **{document['uniqueUrlsSkipped']}**",
              f"- Unverified link locations (blocked, limited or transient): **{totals.get('unverified', 0)}**",
              f"- Repositories with incomplete document scans: **{len(incomplete)}**", "",
@@ -551,14 +558,16 @@ def main():
     print("Largest hosts by unique URL count:", flush=True)
     for host, number in Counter(urlparse.urlsplit(url).hostname for url in urls).most_common(10):
         print(f"  {host}: {number} unique URLs", flush=True)
-    results = check_urls(urls, budget=600 if args.scope == "readme-only" else 3600)
+    results = check_urls(urls)
     document = build_report(rows, locations, results)
     document["scope"] = args.scope
     render_report(args.output, document)
     print(f"Report: {len(document['issues'])} broken link locations. See the run summary.", flush=True)
-    if document["uniqueUrlsNotChecked"] or any(row["error"] or row["skippedDocuments"] for row in rows):
-        print("::warning::Some documents or URLs could not be checked; see the incomplete report.", flush=True)
+    if report_exit_code(document):
+        print("::error::Repository collection or link scheduling did not complete; see the report.", flush=True)
         return 2
+    if document["uniqueUrlsNotChecked"]:
+        print(f"::warning::{document['uniqueUrlsNotChecked']} URLs could not be checked because of external host restrictions; see the report.", flush=True)
     if document["issues"]:
         print("::warning::Repeated missing-link responses detected; see the report.", flush=True)
     return 0
