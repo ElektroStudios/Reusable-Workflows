@@ -6,9 +6,9 @@ A centralized, read-only audit of public repositories owned by the account that 
 
 ## One-time setup
 
-Create a **repository Actions secret** named `GITLEAKS_REPORT_PASSWORD` in this central repository (**Settings > Secrets and variables > Actions > New repository secret**). Use a unique, randomly generated password of at least 24 and at most 128 printable ASCII characters without spaces. Keep the password in your password manager; GitHub does not display the secret value after saving it. Do not reuse a service credential. You do not need to configure any other repository.
+Create a **repository Actions secret** named `GITLEAKS_REPORT_PASSWORD` in this central repository (**Settings > Secrets and variables > Actions > New repository secret**). Choose any nonempty password supported by 7-Zip. No additional length or character restrictions are imposed by the workflow; the value is used unchanged. A strong unique password is recommended. Keep the password in your password manager; GitHub does not display the secret value after saving it. Do not reuse a service credential. You do not need to configure any other repository.
 
-The audit stops before scanning if this secret is missing or invalid. This prevents a count-only audit that cannot be investigated.
+The audit stops before scanning if this secret is missing or empty. This prevents a count-only audit that cannot be investigated.
 
 ## Running the audit
 

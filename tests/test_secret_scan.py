@@ -104,7 +104,7 @@ class SecretScanTests(unittest.TestCase):
     def test_invalid_password_fails_without_writing_report(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
-            for value in ("", "short", "a" * 23, " " * 32):
+            for value in ("", None):
                 with self.subTest(value=value), self.assertRaises(ValueError):
                     SCAN.encrypt_report(output, {}, [], value, "/fake/archiver")
             self.assertEqual(list(output.iterdir()), [])
@@ -147,6 +147,27 @@ class SecretScanTests(unittest.TestCase):
             self.assertEqual(result["scans"]["current"], SCAN.status("clean", 0))
             self.assertTrue(all(item["scope"] == "history" for item in details))
             self.assertTrue(all(item["file"] == "config.txt" for item in details))
+
+    def test_password_validation_preserves_nonempty_passwords(self):
+        for value in ("a", "short", " " * 3, "  password with spaces  ", "contraseña ñ 🔑", "a" * 256, "INVALID-REPORT-PASSWORD"):
+            with self.subTest(value=value):
+                SCAN.validate_password(value)
+
+    @unittest.skipUnless(os.environ.get("TEST_GITLEAKS"), "Real CLI integration test is opt-in.")
+    def test_real_archiver_accepts_custom_passwords(self):
+        archiver = shutil.which("7z") or shutil.which("7zz")
+        self.assertIsNotNone(archiver)
+        for password in ("x", "  contraseña ñ 🔑  ", "INVALID-REPORT-PASSWORD"):
+            with self.subTest(password=password), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                output = root / "artifact"
+                document = SCAN.write_report(output, "both", [SCAN.new_result("Example", ENTRY, "both")])
+                SCAN.encrypt_report(output, document, [], password, archiver)
+                extracted = root / "extracted"
+                self.assertEqual(SCAN.run_quiet([archiver, "x", f"-p{password}",
+                                                f"-o{extracted}", "-y", str(output / "FINDINGS.7z")],
+                                               root, 120), 0)
+                self.assertTrue((extracted / "FINDINGS.html").is_file())
 
     @unittest.skipUnless(os.environ.get("TEST_GITLEAKS"), "Real CLI integration test is opt-in.")
     def test_encrypted_report_can_only_be_opened_with_password(self):
