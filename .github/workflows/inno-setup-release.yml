@@ -1,0 +1,297 @@
+name: Inno Setup Release
+
+on:
+  workflow_call:
+    inputs:
+      installer-archive:
+        description: Repository-relative Inno Setup source ZIP.
+        required: true
+        type: string
+      changelog-path:
+        description: Repository-relative UTF-8 changelog.
+        required: true
+        type: string
+      executable:
+        description: Executable path relative to the application artifact root.
+        required: true
+        type: string
+      asset-prefix:
+        description: Release asset filename prefix, without version.
+        required: true
+        type: string
+      artifact-name:
+        type: string
+        default: application
+      mode:
+        description: build-only or draft.
+        type: string
+        default: build-only
+      include-portable:
+        type: boolean
+        default: true
+
+jobs:
+  prepare:
+    runs-on: windows-2022
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.prepare.outputs.version }}
+    steps:
+      - name: Check publication mode
+        shell: pwsh
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:MODE -cnotin @('build-only', 'draft')) { throw 'Invalid publication mode.' }
+      - name: Checkout application source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Download application artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: ${{ runner.temp }}/release-work/application
+      - name: Read executable file version
+        id: version
+        shell: pwsh
+        env:
+          EXE_PATH: ${{ inputs.executable }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $app = Join-Path $env:RUNNER_TEMP 'release-work/application'
+          $exe = Join-Path $app $env:EXE_PATH
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Executable not found: $exe" }
+          $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+          if ([string]::IsNullOrWhiteSpace($info.FileVersion)) { throw 'Executable file version missing.' }
+          $version = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).$($info.FilePrivatePart)"
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Extract changelog and prepare installer sources
+        id: prepare
+        shell: python
+        env:
+          FILE_VERSION: ${{ steps.version.outputs.version }}
+          INSTALLER_ARCHIVE: ${{ inputs.installer-archive }}
+          CHANGELOG_PATH: ${{ inputs.changelog-path }}
+          ASSET_PREFIX: ${{ inputs.asset-prefix }}
+          INCLUDE_PORTABLE: ${{ inputs.include-portable }}
+        run: |
+          import hashlib
+          import os
+          import re
+          import shutil
+          import stat
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+
+          def require(condition, message):
+              if not condition:
+                  raise ValueError(message)
+
+
+          def normalized_version(value):
+              parts = value.split('.')
+              require(len(parts) in (3, 4) and all(re.fullmatch(r'0|[1-9][0-9]*', p) for p in parts),
+                      f'Invalid numeric version: {value}')
+              return '.'.join(parts[:3]) if len(parts) == 4 and parts[-1] == '0' else value
+
+
+          def changelog_section(text, version):
+              # Match the version token, not arbitrary numbers elsewhere in a heading.
+              pattern = re.compile(r'^\s{0,3}(#{1,6})[ \t]+(?:version[ \t]+)?\[?v?(\d+\.\d+\.\d+(?:\.\d+)?)\]?(?=$|[ \t(])', re.I)
+              heading = re.compile(r'^\s{0,3}(#{1,6})[ \t]+\S')
+              fence = re.compile(r'^\s{0,3}(`{3,}|~{3,})')
+              lines = text.splitlines(keepends=True)
+              headings, matches = [], []
+              active = None
+              for index, line in enumerate(lines):
+                  f = fence.match(line)
+                  if f:
+                      mark = f.group(1)
+                      if active is None:
+                          active = mark
+                      elif mark[0] == active[0] and len(mark) >= len(active) and not line[f.end():].strip():
+                          active = None
+                      continue
+                  if active is not None:
+                      continue
+                  h = heading.match(line)
+                  if h:
+                      headings.append((index, len(h.group(1))))
+                  m = pattern.match(line)
+                  if m and normalized_version(m.group(2)) == version:
+                      matches.append((index, len(m.group(1))))
+              require(len(matches) == 1, f'Expected exactly one changelog section for {version}; found {len(matches)}.')
+              start, level = matches[0]
+              end = next((i for i, depth in headings if i > start and depth <= level), len(lines))
+              body = ''.join(lines[start + 1:end]).strip()
+              require(any(line.strip() and not heading.match(line) and not re.fullmatch(r'\s*[-*_]{3,}\s*', line)
+                          for line in body.splitlines()), f'Changelog section {version} has no content.')
+              return body + '\n'
+
+
+          def update_version(original, version):
+              # Latin-1 is a reversible byte mapping. UTF-16 requires explicit decoding.
+              encoding = 'utf-16-le' if original.startswith(b'\xff\xfe') else ('utf-16-be' if original.startswith(b'\xfe\xff') else 'latin-1')
+              text = original.decode(encoding)
+              pattern = re.compile(r'(?m)^([ \t]*(?:\ufeff|\xef\xbb\xbf)?#define[ \t]+Version[ \t]+\")[^\"\r\n]+(\")')
+              result, count = pattern.subn(lambda m: m.group(1) + version + m.group(2), text)
+              require(count == 1, f'Expected exactly one Version definition; found {count}.')
+              return result.encode(encoding)
+
+
+          def prepare_archive(archive, source, app_files, version, updated_archive):
+              # Preserve every original ZIP entry and metadata, except the two ISS contents.
+              with zipfile.ZipFile(archive) as original:
+                  entries = original.infolist()
+                  seen = set()
+                  for entry in entries:
+                      path = PurePosixPath(entry.filename)
+                      require(not path.is_absolute() and '..' not in path.parts and '\\' not in entry.filename and ':' not in entry.filename,
+                              f'Unsafe archive path: {entry.filename}')
+                      require(not stat.S_ISLNK(entry.external_attr >> 16), f'Symlink not supported: {entry.filename}')
+                      key = entry.filename.rstrip('/').casefold()
+                      require(key not in seen, f'Duplicate archive path: {entry.filename}')
+                      seen.add(key)
+                      if path.parts[0].casefold() in ('{app}', 'output'):
+                          require(entry.is_dir(), f'Unexpected payload in source archive: {entry.filename}')
+                  scripts = [e for e in entries if not e.is_dir() and len(PurePosixPath(e.filename).parts) == 1 and e.filename.lower().endswith('.iss')]
+                  require(len(scripts) == 1, 'Expected exactly one root ISS script.')
+                  main = scripts[0]
+                  embedded_name = '{tmp}/' + main.filename
+                  embedded = [e for e in entries if e.filename.casefold() == embedded_name.casefold()]
+                  require(len(embedded) == 1 and not embedded[0].is_dir(), f'Missing embedded ISS: {embedded_name}')
+                  updated = update_version(original.read(main), version)
+                  original.extractall(source)
+                  (source / main.filename).write_bytes(updated)
+                  (source / embedded[0].filename).write_bytes(updated)
+                  require((source / main.filename).read_bytes() == (source / embedded[0].filename).read_bytes(), 'ISS copy mismatch.')
+                  with zipfile.ZipFile(updated_archive, 'w') as destination:
+                      destination.comment = original.comment
+                      for entry in entries:
+                          data = updated if entry.filename in (main.filename, embedded[0].filename) else original.read(entry)
+                          destination.writestr(entry, data)
+              with zipfile.ZipFile(updated_archive) as result:
+                  require(result.read(main.filename) == result.read(embedded[0].filename), 'Archived ISS copy mismatch.')
+              app = source / '{app}'
+              app.mkdir(exist_ok=True)
+              shutil.copytree(app_files, app, dirs_exist_ok=True)
+              print(f'ISS SHA-256: {hashlib.sha256(updated).hexdigest()}')
+              return source / main.filename
+
+
+          def write_portable(app, destination):
+              with zipfile.ZipFile(destination, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+                  for path in sorted(app.rglob('*')):
+                      if path.is_file():
+                          archive.write(path, path.relative_to(app).as_posix())
+
+
+          def main():
+              workspace = Path(os.environ['GITHUB_WORKSPACE'])
+              work = Path(os.environ['RUNNER_TEMP']) / 'release-work'
+              app = work / 'application'
+              source = work / 'installer'
+              assets = work / 'assets'
+              assets.mkdir()
+              version = normalized_version(os.environ['FILE_VERSION'])
+              notes = changelog_section((workspace / os.environ['CHANGELOG_PATH']).read_text(encoding='utf-8-sig'), version)
+              (work / 'release-notes.md').write_text(notes, encoding='utf-8')
+              stem = os.environ['ASSET_PREFIX']
+              require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', stem), 'Invalid asset prefix.')
+              base = f'{stem}.{version}'
+              script = prepare_archive(workspace / os.environ['INSTALLER_ARCHIVE'], source, app, version, assets / f'{base}.inno-source.zip')
+              if os.environ['INCLUDE_PORTABLE'].lower() == 'true':
+                  write_portable(app, assets / f'{base}.zip')
+              with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+                  print(f'version={version}', f'script={script}', f'base={base}', sep='\n', file=output)
+              print(f'Prepared version {version}.')
+
+
+          if __name__ == '__main__':
+              main()
+      - name: Compile Inno Setup installer
+        shell: pwsh
+        env:
+          SCRIPT_PATH: ${{ steps.prepare.outputs.script }}
+          ASSET_BASE: ${{ steps.prepare.outputs.base }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) { throw "Inno Setup compiler not found: $iscc" }
+          $work = Join-Path $env:RUNNER_TEMP 'release-work'
+          $output = Join-Path $work 'assets'
+          Write-Host "Compiler version: $((Get-Item -LiteralPath $iscc).VersionInfo.FileVersion)"
+          & $iscc "/O$output" "/F$env:ASSET_BASE.setup" $env:SCRIPT_PATH
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed: $LASTEXITCODE" }
+          $installer = Join-Path $output "$env:ASSET_BASE.setup.exe"
+          if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) { throw "Missing installer: $installer" }
+          $compiled = @(Get-ChildItem -LiteralPath $output -File -Filter '*.exe')
+          if ($compiled.Count -ne 1) { throw 'Expected exactly one compiled installer.' }
+      - name: Generate checksums and summary
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'release-work'
+          $assets = Join-Path $work 'assets'
+          $lines = @(Get-ChildItem -LiteralPath $assets -File | Sort-Object Name | ForEach-Object {
+              $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $($_.Name)"
+          })
+          Set-Content -LiteralPath (Join-Path $assets 'SHA256SUMS.txt') -Value $lines -Encoding utf8NoBOM
+          "## Release $env:VERSION" >> $env:GITHUB_STEP_SUMMARY
+          "Source commit: $env:GITHUB_SHA" >> $env:GITHUB_STEP_SUMMARY
+          Get-Content -LiteralPath (Join-Path $work 'release-notes.md') -Raw >> $env:GITHUB_STEP_SUMMARY
+      - name: Upload release preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-preview-${{ steps.prepare.outputs.version }}
+          path: |
+            ${{ runner.temp }}/release-work/assets/
+            ${{ runner.temp }}/release-work/release-notes.md
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    if: inputs.mode == 'draft'
+    needs: prepare
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    concurrency:
+      group: inno-draft-${{ github.repository }}-${{ needs.prepare.outputs.version }}
+      cancel-in-progress: false
+    steps:
+      - name: Download verified release files
+        uses: actions/download-artifact@v4
+        with:
+          name: release-preview-${{ needs.prepare.outputs.version }}
+          path: ${{ runner.temp }}/release-preview
+      - name: Create draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "v$env:VERSION"
+          $repo = $env:GITHUB_REPOSITORY
+          $tags = @(gh api --paginate "repos/$repo/tags?per_page=100" --jq '.[].name')
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot check existing tags.' }
+          if ($tags -ccontains $tag) { throw "Tag already exists: $tag" }
+          $releases = @(gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[].tag_name')
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot check existing releases.' }
+          if ($releases -ccontains $tag) { throw "Release already exists: $tag" }
+          $preview = Join-Path $env:RUNNER_TEMP 'release-preview'
+          $notes = Join-Path $preview 'release-notes.md'
+          if (-not (Test-Path -LiteralPath $notes -PathType Leaf)) { throw 'Release notes not found.' }
+          $assets = @(Get-ChildItem -LiteralPath (Join-Path $preview 'assets') -File | ForEach-Object { $_.FullName })
+          if ($assets.Count -lt 3) { throw 'Release assets missing.' }
+          & gh release create $tag @assets --repo $repo --draft --target $env:GITHUB_SHA --title $env:VERSION --notes-file $notes
+          if ($LASTEXITCODE -ne 0) { throw 'Draft creation failed. Inspect Releases for an incomplete draft before retrying.' }
