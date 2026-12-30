@@ -71,16 +71,16 @@ jobs:
 
 Each project can independently customize its filenames in the caller workflow. The optional format inputs accept literal text and the two placeholders `{prefix}` (the value of `asset-prefix`) and `{version}` (the detected distribution version). The version itself is not changed.
 
-For example:
+For filenames with spaces and no `v` version prefix, use the following caller configuration:
 
 ```yaml
 asset-prefix: 'NET Assembly Info'
-installer-name-format: '{prefix} v{version} SETUP.exe'
-archive-name-format: '{prefix} v{version} PORTABLE.zip'
-source-archive-name-format: '{prefix} v{version} INNO-SOURCE.zip'
+installer-name-format: '{prefix} {version} SETUP.exe'
+archive-name-format: '{prefix} {version} PORTABLE.zip'
+source-archive-name-format: '{prefix} {version} INNO-SOURCE.zip'
 ```
 
-With version `1.3.0`, these formats generate `NET Assembly Info v1.3.0 SETUP.exe`, `NET Assembly Info v1.3.0 PORTABLE.zip` and `NET Assembly Info v1.3.0 INNO-SOURCE.zip` locally. GitHub may normalize asset names (including spaces) when attaching them to a release. To retain the exact historical dotted names, use dots literally in the prefix and formats.
+With version `1.3.0`, these formats generate `NET Assembly Info 1.3.0 SETUP.exe`, `NET Assembly Info 1.3.0 PORTABLE.zip` and `NET Assembly Info 1.3.0 INNO-SOURCE.zip` locally. GitHub may normalize asset names (including spaces) when attaching them to a release. To retain the exact historical dotted names, use dots literally in the prefix and formats.
 
 Names must begin with an ASCII letter or digit and may contain ASCII letters, digits, spaces, dots, underscores, hyphens and parentheses. Names cannot contain directory separators, unresolved placeholders, reserved Windows device names, trailing spaces or dots, or exceed 255 characters. The installer must end in `.exe`; both archives must end in `.zip`. Invalid names stop preparation before compilation.
 
