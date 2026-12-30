@@ -1,6 +1,6 @@
 # Reusable Workflows
 
-A centralized collection of reusable GitHub Actions workflows and automation components for ElektroStudios projects.
+A centralized collection of reusable GitHub Actions workflows and automation components for [@ElektroStudios projects](https://github.com/ElektroStudios?tab=repositories&sort=name).
 
 The repository is intended for general-purpose automation across projects, regardless of programming language, framework, platform or development lifecycle. Each workflow has its own purpose, configuration, documentation and usage examples.
 
