@@ -183,3 +183,26 @@ class PackagingTests(unittest.TestCase):
         version = PREFLIGHT["version_from_heading"](text)
         self.assertEqual(PREFLIGHT["changelog_section"](text, version),
                          PACKAGE["changelog_section"](text, version))
+
+ 
+class VirusTotalConfigurationTests(unittest.TestCase):
+    def test_missing_required_key_fails(self):
+        document = read_yaml(WORKFLOWS / "inno-setup-release.yml")
+        step = next(s for s in script_steps(document) if s.get("id") == "vt_config")
+        with patch.dict(os.environ, VT_API_KEY="", REQUIRE_VIRUSTOTAL="true"):
+            with self.assertRaisesRegex(ValueError, "VT_API_KEY is missing"):
+                exec(compile(step["run"], "vt_config", "exec"), {})
+
+    def test_optional_key_and_configured_key(self):
+        document = read_yaml(WORKFLOWS / "inno-setup-release.yml")
+        step = next(s for s in script_steps(document) if s.get("id") == "vt_config")
+        for key, expected in (("", "false"), ("test-key", "true")):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "output"
+                summary = Path(directory) / "summary"
+                with patch.dict(os.environ, VT_API_KEY=key, REQUIRE_VIRUSTOTAL="false",
+                                GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(summary)):
+                    exec(compile(step["run"], "vt_config", "exec"), {})
+                self.assertEqual(output.read_text(encoding="utf-8").strip(), f"enabled={expected}")
+                if not key:
+                    self.assertIn("no reports generated", summary.read_text(encoding="utf-8"))

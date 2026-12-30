@@ -36,9 +36,10 @@ Repository file paths are relative to the caller repository root; the executable
 | `source-archive-name-format` | string | No | `{prefix}.{version}.inno-source.zip` | Updated installer source ZIP filename template (Actions preview only). |
 | `artifact-name` | string | No | `application` | Name of the intermediate artifact containing the compiled application. |
 | `mode` | string | No | `build-only` | Either `build-only` or `draft`. |
+| `require-virustotal` | boolean | No | `false` | Require VirusTotal scanning; reject a missing API key before packaging. |
 | `replace-app-payload` | boolean | No | `false` | Discard all original files and subdirectories under `{app}` in a legacy source archive, replacing them with the caller's staged application files. The tracked ZIP is not modified. |
 
-No additional secrets or personal access tokens are required. The caller must allow `contents: read` for preparation and `contents: write` if creating a draft release. When enabling attestations, grant `attestations: write` and `id-token: write` on the calling release job. Public repositories support attestations; private/internal repositories require GitHub Enterprise Cloud. The updated caller example enables attestations for public repositories only.
+VirusTotal scanning requires an Actions secret named `VT_API_KEY` in the calling repository, forwarded explicitly via the job-level `secrets` mapping. Set `require-virustotal: true` to fail immediately if the key is absent. Legacy callers without a key or this requirement remain supported; their job summary explicitly states that no reports were generated. No personal access token is required. The caller must allow `contents: read` for preparation and `contents: write` if creating a draft release. When enabling attestations, grant `attestations: write` and `id-token: write` on the calling release job. Public repositories support attestations; private/internal repositories require GitHub Enterprise Cloud. The updated caller example enables attestations for public repositories only.
 
 ## Usage
 
@@ -51,7 +52,10 @@ jobs:
     permissions:
       contents: write
     uses: ElektroStudios/Reusable-Workflows/.github/workflows/inno-setup-release.yml@main
+    secrets:
+      VT_API_KEY: ${{ secrets.VT_API_KEY }}
     with:
+      require-virustotal: true
       # Repository-relative paths to the installer sources and changelog.
       installer-archive: '# Inno Setup source-code.zip'
       changelog-path: 'Docs/CHANGELOG.md'
@@ -80,6 +84,8 @@ Use the complete caller example to run preflight before the build, collect depen
 - **SBOM:** Microsoft SBOM Tool 4.1.13 generates `metadata/SBOM.spdx.json` (SPDX 2.2), using the portable payload, source checkout and collected NuGet metadata. Source-based detection can include build/test dependencies and may miss manually bundled or frozen dependencies; it is not a guarantee of exhaustive runtime component coverage.
 - **Installer smoke test:** a fresh Windows runner downloads the preview, silently installs into an isolated temporary directory, validates the main binary by hash, compares matching installed paths against the inventory, runs the uninstaller and checks that application binaries are gone. Missing original-relative-path entries are reported because installer components and paths can differ. The test does not launch the application, validate GUI behavior, or prove that registry entries and files outside the installation directory are removed. A required reboot or custom installer layout may require project-specific adaptation. Logs and `INSTALLER-TEST.json` are in a separate `installer-test-VERSION` artifact for seven days.
 - **Attestations:** after the installer test passes, GitHub signs provenance for the installer and portable ZIP, and a separate SBOM attestation for the ZIP. Both `build-only` and `draft` generate attestations when enabled, without creating tags in build-only mode. Attestations are not Windows Authenticode signatures. Verify the files with `gh attestation verify FILE --repo OWNER/REPO` or add `--predicate-type https://spdx.dev/Document` for the ZIP SBOM attestation.
+
+- **VirusTotal:** the final installer and portable ZIP are submitted for public analysis (or an existing SHA-256 report is reused). Links are included in the job summary and release notes in both modes. API failures or missing reports block preparation when scanning is enabled. Reports can still be processing; detections do not automatically block draft creation. Only enable scanning for files intended for public distribution because submissions are shared with VirusTotal.
 
 An unsuccessful required verification or attestation blocks draft creation. Only the original two distribution files are attached to a draft; metadata stays in the Actions preview and attestations are stored by GitHub.
 

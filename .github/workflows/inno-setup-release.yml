@@ -58,9 +58,13 @@ on:
         description: build-only or draft.
         type: string
         default: build-only
+      require-virustotal:
+        description: Fail if the caller does not provide VT_API_KEY; enable only for files intended for public distribution.
+        type: boolean
+        default: false
     secrets:
       VT_API_KEY:
-        description: VirusTotal API key for public distribution scans; omit to skip scanning.
+        description: VirusTotal API key for public distribution scans; required when require-virustotal is enabled.
         required: false
 
 jobs:
@@ -80,13 +84,32 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:MODE -cnotin @('build-only', 'draft')) { throw 'Invalid publication mode.' }
+      - name: Check VirusTotal configuration
+        id: vt_config
+        shell: python
+        env:
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+          REQUIRE_VIRUSTOTAL: ${{ inputs.require-virustotal }}
+        run: |
+          import os
+          from pathlib import Path
+
+          enabled = bool(os.environ['VT_API_KEY'].strip())
+          if not enabled and os.environ['REQUIRE_VIRUSTOTAL'].lower() == 'true':
+              raise ValueError('VT_API_KEY is missing. Create the repository Actions secret and forward it to the reusable release workflow.')
+          with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as output:
+              print(f'enabled={str(enabled).lower()}', file=output)
+          if not enabled:
+              with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8') as summary:
+                  print('## VirusTotal: not configured (no reports generated)', file=summary)
+              print('::notice::VirusTotal not configured. No files were submitted.')
       - name: Checkout application source
-        uses: actions/checkout@v4
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
       - name: Download application artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: ${{ inputs.artifact-name }}
           path: ${{ runner.temp }}/release-work/application
@@ -362,7 +385,7 @@ jobs:
           if ($compiled.Count -ne 1) { throw 'Expected exactly one compiled installer.' }
       - name: Download resolved dependency metadata
         if: inputs.expected-version != ''
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: release-dependencies
           path: ${{ runner.temp }}/release-dependencies
@@ -500,19 +523,6 @@ jobs:
           Copy-Item -LiteralPath $documents[0].FullName -Destination (Join-Path $metadata 'SBOM.spdx.json')
           'Generated SPDX SBOM (distribution files and detected source dependencies).' >> $env:GITHUB_STEP_SUMMARY
 
-      - name: Check VirusTotal configuration
-        id: vt_config
-        shell: pwsh
-        env:
-          VT_API_KEY: ${{ secrets.VT_API_KEY }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if ([string]::IsNullOrWhiteSpace($env:VT_API_KEY)) {
-              'enabled=false' >> $env:GITHUB_OUTPUT
-              Write-Warning 'VirusTotal scan skipped: VT_API_KEY was not supplied by the calling workflow.'
-          } else {
-              'enabled=true' >> $env:GITHUB_OUTPUT
-          }
       - name: Scan distribution files with VirusTotal
         id: virustotal
         if: steps.vt_config.outputs.enabled == 'true'
@@ -586,7 +596,7 @@ jobs:
           Get-Content -LiteralPath (Join-Path $work 'release-notes.md') -Raw >> $env:GITHUB_STEP_SUMMARY
       - name: Upload release preview
         id: upload_preview
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: release-preview-${{ steps.prepare.outputs.version }}
           path: |
@@ -621,7 +631,7 @@ jobs:
       contents: read
     steps:
       - name: Download release preview into clean runner
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: release-preview-${{ needs.prepare.outputs.version }}
           path: ${{ runner.temp }}/release-preview
@@ -716,7 +726,7 @@ jobs:
 
       - name: Upload installer test report and logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: installer-test-${{ needs.prepare.outputs.version }}
           path: ${{ runner.temp }}/installer-test-logs/
@@ -731,7 +741,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Download verified release preview
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: release-preview-${{ needs.prepare.outputs.version }}
           path: ${{ runner.temp }}/release-preview
@@ -762,7 +772,7 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Download verified release files
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: release-preview-${{ needs.prepare.outputs.version }}
           path: ${{ runner.temp }}/release-preview
