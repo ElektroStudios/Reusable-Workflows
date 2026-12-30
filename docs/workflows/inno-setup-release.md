@@ -11,10 +11,10 @@ The workflow does not automatically publish a release or commit changes to the c
 ## Prerequisites
 
 - A caller workflow that uploads compiled application files as a GitHub Actions artifact.
-- A main Windows executable containing a numeric file version.
+- A main Windows executable or DLL containing a numeric file version.
 - A UTF-8 Markdown changelog with exactly one nonempty section matching the release version.
 - An Inno Setup source ZIP containing exactly one root ISS script, one corresponding copy under `{tmp}`, and a single `#define Version "..." `.
-- No files under `{app}` or `Output` in the source archive. These directories may be empty or absent.
+- No files under `Output` in the source archive. By default, `{app}` must also be empty or absent. For legacy archives containing application files, explicitly enable `replace-app-payload` and stage any required supplementary files in the caller's application artifact.
 - Access to the reusable workflow and its required GitHub Actions. The runner is currently `windows-2022`, using its preinstalled Inno Setup 6 compiler.
 
 ## Inputs
@@ -25,10 +25,11 @@ Repository file paths are relative to the caller repository root; the executable
 | --- | --- | --- | --- | --- |
 | `installer-archive` | string | Yes | — | Path to the Inno Setup source ZIP. |
 | `changelog-path` | string | Yes | — | Path to the UTF-8 Markdown changelog. |
-| `executable` | string | Yes | — | Main executable path relative to the root of the application artifact; its Windows file version determines the release version. |
+| `executable` | string | Yes | — | Main executable or DLL path relative to the root of the application artifact; its Windows file version determines the release version. |
 | `asset-prefix` | string | Yes | — | Generated distribution filename prefix, without version. Currently accepts ASCII letters, digits, dots, underscores and hyphens, beginning with a letter or digit. |
 | `artifact-name` | string | No | `application` | Name of the intermediate artifact containing the compiled application. |
 | `mode` | string | No | `build-only` | Either `build-only` or `draft`. |
+| `replace-app-payload` | boolean | No | `false` | Discard all original files and subdirectories under `{app}` in a legacy source archive, replacing them with the caller's staged application files. The tracked ZIP is not modified. |
 
 No additional secrets or personal access tokens are required. The caller must allow `contents: read` for preparation and `contents: write` if creating a draft release.
 
@@ -73,9 +74,9 @@ Using the example caller, open **Actions → Publish Release → Run workflow** 
 ## Processing
 
 1. Download the caller's application artifact and read the selected executable's Windows file version. A fourth component of zero is omitted (for example, `2.5.8.0` becomes `2.5.8`).
-2. Extract exactly one matching version section from the changelog, preserving its nested headings and Markdown content. Headings such as `## v2.5.8 *(current)* 🆕` are supported.
+2. Extract exactly one matching version section from the changelog, preserving its nested headings and Markdown content. Headings such as `## v2.5.8 *(current)* 🆕` are supported. A legacy `v1.3` heading also matches distribution version `1.3.0`, without changing the distribution version. Multiple matching sections are rejected.
 3. Exclude PDB files recursively and XML files identified as .NET documentation by their parsed structure (a `doc` root containing `assembly/name` or `members`). Other XML files and application configuration files are retained. The original build artifact is not modified.
-4. Extract and validate the installer source archive. Update the main ISS version while preserving its encoding and line endings, synchronize the corresponding ISS under `{tmp}` byte for byte, and create an updated source ZIP without application binaries.
+4. Extract and validate the installer source archive. Update the main ISS version while preserving its encoding and line endings, synchronize the corresponding ISS under `{tmp}` byte for byte, and create an updated source ZIP without application binaries. When `replace-app-payload` is enabled, discard the original `{app}` contents before extracting or repacking; the caller must explicitly supply any supplementary files it needs.
 5. Populate `{app}` with the filtered application files, create the application ZIP, and compile the installer with Inno Setup.
 6. Generate SHA-256 checksums, upload the release preview and add its download URL to the job summary.
 7. In draft mode only, create a draft release from the generated files and version-specific notes.

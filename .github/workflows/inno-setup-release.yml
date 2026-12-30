@@ -12,7 +12,7 @@ on:
         required: true
         type: string
       executable:
-        description: Executable path relative to the application artifact root.
+        description: Version-bearing executable or DLL path relative to the application artifact root.
         required: true
         type: string
       asset-prefix:
@@ -22,6 +22,10 @@ on:
       artifact-name:
         type: string
         default: application
+      replace-app-payload:
+        description: Explicitly discard existing contents under {app} in a legacy installer source ZIP.
+        type: boolean
+        default: false
       mode:
         description: build-only or draft.
         type: string
@@ -52,7 +56,7 @@ jobs:
         with:
           name: ${{ inputs.artifact-name }}
           path: ${{ runner.temp }}/release-work/application
-      - name: Read executable file version
+      - name: Read application file version
         id: version
         shell: pwsh
         env:
@@ -74,6 +78,7 @@ jobs:
           INSTALLER_ARCHIVE: ${{ inputs.installer-archive }}
           CHANGELOG_PATH: ${{ inputs.changelog-path }}
           ASSET_PREFIX: ${{ inputs.asset-prefix }}
+          REPLACE_APP_PAYLOAD: ${{ inputs.replace-app-payload }}
         run: |
           import hashlib
           import os
@@ -99,7 +104,7 @@ jobs:
 
           def changelog_section(text, version):
               # Match the version token, not arbitrary numbers elsewhere in a heading.
-              pattern = re.compile(r'^\s{0,3}(#{1,6})[ \t]+(?:version[ \t]+)?\[?v?(\d+\.\d+\.\d+(?:\.\d+)?)\]?(?=$|[ \t(])', re.I)
+              pattern = re.compile(r'^\s{0,3}(#{1,6})[ \t]+(?:version[ \t]+)?\[?v?(\d+\.\d+(?:\.\d+){0,2})\]?(?=$|[ \t(])', re.I)
               heading = re.compile(r'^\s{0,3}(#{1,6})[ \t]+\S')
               fence = re.compile(r'^\s{0,3}(`{3,}|~{3,})')
               lines = text.splitlines(keepends=True)
@@ -120,8 +125,14 @@ jobs:
                   if h:
                       headings.append((index, len(h.group(1))))
                   m = pattern.match(line)
-                  if m and normalized_version(m.group(2)) == version:
-                      matches.append((index, len(m.group(1))))
+                  if m:
+                      # Accept legacy major.minor headings for major.minor.0 only.
+                      # This affects changelog matching, not the distribution version.
+                      token = m.group(2)
+                      if token.count('.') == 1:
+                          token += '.0'
+                      if normalized_version(token) == version:
+                          matches.append((index, len(m.group(1))))
               require(len(matches) == 1, f'Expected exactly one changelog section for {version}; found {len(matches)}.')
               start, level = matches[0]
               end = next((i for i, depth in headings if i > start and depth <= level), len(lines))
@@ -141,8 +152,9 @@ jobs:
               return result.encode(encoding)
 
 
-          def prepare_archive(archive, source, app_files, version, updated_archive):
-              # Preserve every original ZIP entry and metadata, except the two ISS contents.
+          def prepare_archive(archive, source, app_files, version, updated_archive, replace_app_payload):
+              # Preserve original ZIP entries and metadata, except the synchronized ISS files
+              # and any explicitly discarded legacy application payload.
               with zipfile.ZipFile(archive) as original:
                   entries = original.infolist()
                   seen = set()
@@ -154,8 +166,15 @@ jobs:
                       key = entry.filename.rstrip('/').casefold()
                       require(key not in seen, f'Duplicate archive path: {entry.filename}')
                       seen.add(key)
-                      if path.parts[0].casefold() in ('{app}', 'output'):
+                      if path.parts[0].casefold() == 'output' or (
+                              path.parts[0].casefold() == '{app}' and not replace_app_payload):
                           require(entry.is_dir(), f'Unexpected payload in source archive: {entry.filename}')
+                  if replace_app_payload:
+                      # Never merge old binaries with the new application artifact.
+                      entries = [e for e in entries if not (
+                          PurePosixPath(e.filename).parts[0].casefold() == '{app}' and
+                          len(PurePosixPath(e.filename).parts) > 1)]
+                      print('Discarded legacy application payload from installer sources.')
                   scripts = [e for e in entries if not e.is_dir() and len(PurePosixPath(e.filename).parts) == 1 and e.filename.lower().endswith('.iss')]
                   require(len(scripts) == 1, 'Expected exactly one root ISS script.')
                   main = scripts[0]
@@ -163,7 +182,7 @@ jobs:
                   embedded = [e for e in entries if e.filename.casefold() == embedded_name.casefold()]
                   require(len(embedded) == 1 and not embedded[0].is_dir(), f'Missing embedded ISS: {embedded_name}')
                   updated = update_version(original.read(main), version)
-                  original.extractall(source)
+                  original.extractall(source, members=entries)
                   (source / main.filename).write_bytes(updated)
                   (source / embedded[0].filename).write_bytes(updated)
                   require((source / main.filename).read_bytes() == (source / embedded[0].filename).read_bytes(), 'ISS copy mismatch.')
@@ -225,7 +244,9 @@ jobs:
               require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', stem), 'Invalid asset prefix.')
               base = f'{stem}.{version}'
               remove_development_files(app)
-              script = prepare_archive(workspace / os.environ['INSTALLER_ARCHIVE'], source, app, version, assets / f'{base}.inno-source.zip')
+              replace_app_payload = os.environ['REPLACE_APP_PAYLOAD'].lower() == 'true'
+              script = prepare_archive(workspace / os.environ['INSTALLER_ARCHIVE'], source, app, version,
+                                       assets / f'{base}.inno-source.zip', replace_app_payload)
               write_application_zip(app, assets / f'{base}.zip')
               with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
                   print(f'version={version}', f'script={script}', f'base={base}', sep='\n', file=output)
