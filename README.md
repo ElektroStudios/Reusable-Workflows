@@ -11,7 +11,7 @@ The repository is intended for general-purpose automation across projects, regar
 | [Inno Setup Release](.github/workflows/inno-setup-release.yml) | Package prebuilt Windows applications, compile and test Inno Setup installers, generate distribution inventories and SBOMs, attest artifacts and prepare draft releases. [Documentation](docs/workflows/inno-setup-release.md) |
 | [Release Preflight](.github/workflows/release-preflight.yml) | Validate release metadata, changelog, installer sources and duplicate versions before compilation. [Documentation](docs/workflows/release-preflight.md) |
 | [Secret Scan](.github/workflows/secret-scan.yml) | Weekly and manual Gitleaks audit across owned public repositories; current and historical findings in one encrypted, actionable report. [Documentation](docs/workflows/secret-scan.md) |
-| [Link Checker](.github/workflows/link-checker.yml) | Weekly audit of root README links across owned public repositories, with optional manual full Markdown scanning, with a paginated report of repeated HTTP 404/410 responses. [Documentation](docs/workflows/link-checker.md) |
+| [Link Checker](.github/workflows/link-checker.yml) | Weekly audit of root README links across owned public repositories, with optional manual full Markdown scanning, with a paginated report of verified broken links. [Documentation](docs/workflows/link-checker.md) |
 
 The catalog lists implemented workflows only. Additional workflows can be introduced independently for continuous integration, testing, code quality, security, documentation, repository maintenance, deployment or other automation needs.
 
