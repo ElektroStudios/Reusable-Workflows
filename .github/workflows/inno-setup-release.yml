@@ -237,18 +237,19 @@ jobs:
 
 
           def remove_development_files(app):
-              # Remove debugging symbols and compiler-generated XML documentation.
-              # Preserve application XML configuration, manifests and other data.
-              for path in sorted(app.rglob('*')):
-                  if not path.is_file():
-                      continue
+              # Match assembly documentation by filename, even if its XML is malformed.
+              # Preserve unrelated XML data and runtime configuration files.
+              files = sorted(path for path in app.rglob('*') if path.is_file())
+              assembly_docs = {path.with_suffix('.xml').as_posix().casefold()
+                               for path in files if path.suffix.casefold() in ('.exe', '.dll')}
+              for path in files:
                   suffix = path.suffix.casefold()
-                  remove = suffix == '.pdb'
-                  if suffix == '.xml':
+                  remove = suffix == '.pdb' or (suffix == '.xml' and path.as_posix().casefold() in assembly_docs)
+                  if suffix == '.xml' and not remove:
                       try:
                           root = ET.parse(path).getroot()
                       except ET.ParseError:
-                          # Non-documentation XML is not a distribution exclusion.
+                          # Preserve malformed XML that does not accompany an assembly.
                           continue
                       remove = root.tag == 'doc' and (
                           root.find('assembly/name') is not None or
