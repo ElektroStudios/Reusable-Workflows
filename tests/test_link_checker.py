@@ -99,6 +99,33 @@ https://site.org/fenced
             self.assertNotIn("<script>bad</script>", page)
             self.assertIn('id="repoPager"', page)
 
+    def test_scheduler_checks_multiple_hosts_and_reports_progress(self):
+        urls = ["https://a.org/" + str(i) for i in range(10)] + ["https://b.org/1", "https://c.org/1"]
+        messages = []
+        calls = []
+        def check(url):
+            calls.append(url)
+            return "ok", "200"
+        results = SCAN.check_urls(urls, checker=check, workers=3, per_host=1, emit=messages.append)
+        self.assertEqual(set(results), set(urls))
+        self.assertIn("https://b.org/1", calls[:3])
+        self.assertIn("https://c.org/1", calls[:3])
+        self.assertIn("12/12 (100.0%)", messages[-1])
+        self.assertIn("reachable: 12", messages[-1])
+
+    def test_budget_does_not_count_unstarted_urls_as_checked(self):
+        url = "https://site.org/1"
+        with patch.object(SCAN, "check_url") as checker:
+            results = SCAN.check_urls([url], checker=checker, budget=0, emit=lambda _: None)
+            checker.assert_not_called()
+        rows = [{"repository": "Example/Repo", "fork": False, "archived": False,
+                 "documents": 1, "skippedDocuments": 0, "error": None, "commit": "a" * 40}]
+        report = SCAN.build_report(rows, {"Example/Repo": {(url, "README.md", 1)}}, results)
+        self.assertEqual(report["uniqueUrlsChecked"], 0)
+        self.assertEqual(report["uniqueUrlsNotChecked"], 1)
+        self.assertEqual(report["totals"]["unverified"], 1)
+        self.assertEqual(report["issues"], [])
+
     def test_scope(self):
         self.assertTrue(SCAN.is_document("README.md", "readme-only"))
         self.assertFalse(SCAN.is_document("docs/README.md", "readme-only"))

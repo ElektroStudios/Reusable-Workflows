@@ -18,7 +18,7 @@ const d=JSON.parse(document.getElementById("data").textContent), $=id=>document.
 let selected=null, rp=0, ip=0;
 function node(tag,text,cls){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n}
 function metric(label,value){const n=node("div",undefined,"metric");n.append(node("b",String(value)),node("span",label));return n}
-$("subtitle").textContent="Current default branch · "+d.scope+" · Public repositories";
+$("subtitle").textContent="Current default branch · "+d.scope+" · Public repositories · "+d.uniqueUrlsChecked+" / "+d.uniqueUrlsDiscovered+" unique URLs checked"+(d.uniqueUrlsNotChecked?" · INCOMPLETE: "+d.uniqueUrlsNotChecked+" URLs not checked":"");
 $("metrics").append(metric("Repositories",d.repositories.length),metric("Broken link locations",d.issues.length),metric("Unverified locations",d.totals.unverified||0),metric("Incomplete repositories",d.repositories.filter(r=>r.error||r.skippedDocuments).length));
 function pager(id,total,size,page,change){const n=$(id);n.replaceChildren();let pages=Math.max(1,Math.ceil(total/size));n.append(node("span",total?((page*size+1)+"–"+Math.min(total,(page+1)*size)+" / "+total):"0 results"));for(const [label,p,disabled] of [["Previous",page-1,page===0],["Next",page+1,page>=pages-1]]){const b=node("button",label);b.disabled=disabled;b.onclick=()=>change(p);n.append(b)}}
 function choose(repo){selected=repo;ip=0;renderRepos();renderIssues()}
