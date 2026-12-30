@@ -2,7 +2,13 @@
 
 [Repository overview](../../README.md) | [Workflow source](../../.github/workflows/secret-scan.yml) | [Gitleaks CLI](https://github.com/gitleaks/gitleaks)
 
-A centralized, read-only audit of public repositories owned by the account that hosts this workflow. No caller workflows, repository secrets, API keys, or Gitleaks licenses are required.
+A centralized, read-only audit of public repositories owned by the account that hosts this workflow. A single run produces both current and historical findings, with actionable locations in an encrypted report. No caller workflows or Gitleaks licenses are required.
+
+## One-time setup
+
+Create a **repository Actions secret** named `GITLEAKS_REPORT_PASSWORD` in this central repository (**Settings > Secrets and variables > Actions > New repository secret**). Use a unique, randomly generated password of at least 24 and at most 128 printable ASCII characters without spaces. Keep the password in your password manager; GitHub does not display the secret value after saving it. Do not reuse a service credential. You do not need to configure any other repository.
+
+The audit stops before scanning if this secret is missing or invalid. This prevents a count-only audit that cannot be investigated.
 
 ## Running the audit
 
@@ -10,26 +16,23 @@ Open **Actions > Secret Scan > Run workflow** on the default branch. The schedul
 
 | Input | Type | Default | Description |
 | --- | --- | --- | --- |
-| repository | string | empty | Scan all selected public repositories, or enter one repository name without the owner. |
-| mode | choice | history | Scan reachable Git history or the current default branch snapshot. |
-| include-archived | boolean | true | Include archived public repositories. |
-| include-forks | boolean | false | Include public forks owned by the account. |
+| repository | string | empty | Scan all selected public repositories, or enter one repository name without the owner. An explicit repository overrides the archived and fork filters. |
+| mode | choice | both | Scan the current default branch snapshot and reachable Git history in one run. Optional current-only or history-only modes. |
+| include-archived | boolean | true | Include archived public repositories in global scans. |
+| include-forks | boolean | true | Include public forks owned by the account in global scans. |
 
 The scheduled run uses the defaults. The GitHub REST API is paginated, so new repositories are discovered automatically. Private repositories are always excluded; never grant a broad personal access token to this public workflow.
 
-## Implementation and security
+## Reading the results
 
-The workflow installs Gitleaks 8.30.1 using its pinned Linux x64 release archive and verifies the SHA-256 digest before extracting the executable. It uses the official CLI, not a separately licensed action.
+1. Open the completed workflow run's **Summary** page. Separate totals for current and historical findings, scan errors and pending scans are shown first. Repositories requiring attention are listed before clean repositories, with fork and archive labels.
+2. Under **Artifacts**, download **secret-audit** and extract the outer ZIP.
+3. Open and extract **FINDINGS.7z** using [7-Zip](https://www.7-zip.org/) and the password saved in the repository secret.
+4. Open **FINDINGS.html** in a browser. All selected repositories are included in one report; findings from the current snapshot appear first. Each row contains repository, scope, file, start/end line, detection rule and commit. **FINDINGS.json** provides the same information for programmatic analysis.
 
-The Python scanner creates temporary bare clones (no checkout, hooks, application execution, or submodule fetching). History mode scans patches reachable from fetched branches and tags; current mode scans the shallow default branch snapshot. It uses the built-in Gitleaks rules instead of repository-specific ignore settings. At most two repositories are cloned and scanned at once. Clone and scanner operations have timeouts and the job has an overall timeout.
+The unencrypted SUMMARY.json and SUMMARY.md contain aggregate counts only. Findings from current and history can overlap; do not subtract or add their counts to infer unique or historical-only secrets. Review the current snapshot first, then inspect history for potentially exposed old credentials. Rotate or revoke confirmed secrets; do not assume findings are authentic or active.
 
-The discovery token is read-only and removed from the child process environment. The audit never writes to the scanned repositories, verifies credentials against external services, or revokes secrets.
-
-## Reports
-
-The workflow summary and the downloadable **secret-audit** artifact contain SUMMARY.json and SUMMARY.md, including repository names, statuses and finding counts. Reports are retained for seven days. The report is updated as scans finish.
-
-| Status | Meaning |
+| Scan status | Meaning |
 | --- | --- |
 | clean | No findings detected. |
 | findings | One or more potential secrets detected. |
@@ -37,9 +40,17 @@ The workflow summary and the downloadable **secret-audit** artifact contain SUMM
 | error | Clone, scan or report processing failed. |
 | pending | Scan did not finish. |
 
-A nonzero number of findings fails the workflow after the audit completes. Scan errors also fail it. A completed report is uploaded even if the scanning step fails. A cancelled or timed-out job may not be able to upload its report.
+A green workflow means the audit and encrypted report completed successfully, not that no secrets were found. Findings generate a warning, not a technical failure. Scan errors and encryption failures cause a red run. Reports are retained for seven days. A cancelled or timed-out job may not be able to upload a report.
 
-Because this repository is public, raw scanner output, secret values, matched text, filenames, line numbers and commit locations are deliberately not published, even in redacted form. Raw temporary reports are discarded. To investigate a flagged repository, use the official Gitleaks CLI on a trusted local machine with access to the repository, inspect its redacted output privately, and revoke or rotate any confirmed exposed credential before considering history cleanup.
+## Implementation and security
+
+The workflow installs Gitleaks 8.30.1 using its pinned Linux x64 release archive and verifies the SHA-256 digest before extracting the executable. It uses the official CLI.
+
+The scanner creates temporary bare clones (no checkout, hooks, application execution, or submodule fetching). In both mode, one full clone provides reachable branch/tag history and a local shallow clone provides the current default branch snapshot. It uses built-in Gitleaks rules instead of repository-specific ignore settings. At most two repositories are cloned and scanned at once. Operations have timeouts.
+
+The discovery token and report password are not inherited by scanner or Git subprocesses. The audit never writes to the scanned repositories, verifies credentials against external services, or revokes secrets.
+
+The detailed report explicitly retains only location metadata, not secret values, matched text or commit messages. Location metadata is sensitive, so it is written to a temporary directory, encrypted in a 7-Zip AES-256 archive with encrypted headers, and verified before the archive is uploaded. Raw reports and unencrypted detailed reports are not uploaded or logged. A weak password can undermine encryption; use a random password and keep it private.
 
 ## Limitations
 
@@ -47,4 +58,4 @@ Findings are potential secrets, not proof that credentials are authentic or acti
 
 ## Validation
 
-The existing workflow validation CI runs unit tests for pagination, scope filtering, report sanitization, and error handling. It also runs a real CLI integration test against a synthetic local Git repository, including history and current snapshot modes. No real credentials or actual repository findings are used in the test fixture.
+The existing workflow validation CI runs tests for pagination, scope filtering, report sanitization, error handling and password validation. It also runs real CLI integration tests on a synthetic Git repository for both scopes and verifies that the encrypted HTML/JSON report can be decrypted with the correct password but not with an incorrect password.
