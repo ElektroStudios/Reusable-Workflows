@@ -247,8 +247,8 @@ def write_report(output, mode, results):
 
 
 def validate_password(password):
-    if not isinstance(password, str) or not re.fullmatch(r"[!-~]{24,128}", password):
-        raise ValueError("Set the GITLEAKS_REPORT_PASSWORD repository secret to a strong random password (24-128 printable ASCII characters without spaces).")
+    if not isinstance(password, str) or not password:
+        raise ValueError("The GITLEAKS_REPORT_PASSWORD repository secret is missing or empty.")
 
 
 def encrypt_report(output, document, details, password, archiver):
@@ -289,7 +289,8 @@ def encrypt_report(output, document, details, password, archiver):
                 raise RuntimeError("Encrypted report creation failed.")
             if run_quiet([archiver, "t", f"-p{password}", str(staging)], root, 120) != 0:
                 raise RuntimeError("Encrypted report verification failed.")
-            if run_quiet([archiver, "t", "-pINVALID-REPORT-PASSWORD", str(staging)], root, 120) == 0:
+            wrong_password = "INVALID-REPORT-PASSWORD" if password != "INVALID-REPORT-PASSWORD" else "OTHER-INVALID-PASSWORD"
+            if run_quiet([archiver, "t", f"-p{wrong_password}", str(staging)], root, 120) == 0:
                 raise RuntimeError("Report unexpectedly opened with an invalid password.")
             staging.replace(target)
     finally:
