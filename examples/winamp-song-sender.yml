@@ -22,8 +22,19 @@ permissions:
   contents: read
 
 jobs:
+  preflight:
+    permissions:
+      contents: read
+    uses: ElektroStudios/Reusable-Workflows/.github/workflows/release-preflight.yml@main
+    with:
+      installer-archive: '# Inno Setup source-code.zip'
+      changelog-path: 'Docs/CHANGELOG.md'
+      executable: 'Winamp Song Sender.exe'
+      mode: ${{ inputs.mode }}
+
   # Compile the application independently of the reusable release workflow.
   build:
+    needs: preflight
     # Windows runner with Visual Studio and the .NET Framework build tools.
     runs-on: windows-2025-vs2026
     steps:
@@ -51,6 +62,9 @@ jobs:
           New-Item -ItemType Directory -Path $target | Out-Null
           Get-ChildItem -LiteralPath $source -Force | Copy-Item -Destination $target -Recurse -Force
           if (-not (Test-Path -LiteralPath (Join-Path $target 'Winamp Song Sender.exe') -PathType Leaf)) { throw 'Application executable not found.' }
+      - name: Collect resolved dependency metadata
+        uses: ElektroStudios/Reusable-Workflows/.github/actions/collect-release-dependencies@main
+
       # Transfer the compiled files to the reusable workflow; this is not a public release asset.
       - name: Upload application binaries
         uses: actions/upload-artifact@v4
@@ -67,13 +81,17 @@ jobs:
   # Generate release notes, clean distribution binaries, build Inno Setup and package the output.
   release:
     # Do not prepare release files unless the application build succeeds.
-    needs: build
+    needs: [preflight, build]
     permissions:
       # Required to create a draft release in this application repository.
       contents: write
+      attestations: write
+      id-token: write
     # Shared implementation; @main follows updates to the central repository.
     uses: ElektroStudios/Reusable-Workflows/.github/workflows/inno-setup-release.yml@main
     with:
+      expected-version: ${{ needs.preflight.outputs.version }}
+      attest-artifacts: ${{ github.event.repository.private == false }}
       # Path to the Inno Setup source ZIP, relative to the repository root.
       # Keep the original installer resources and both ISS copies in the archive.
       installer-archive: '# Inno Setup source-code.zip'
@@ -83,17 +101,11 @@ jobs:
       # Main executable path relative to the compiled application artifact root.
       # Its Windows FileVersion determines the release version (e.g. 2.5.8.0 -> 2.5.8).
       executable: 'Winamp Song Sender.exe'
-      # Prefix for generated distribution filenames, not the internal executable name.
-      # The version is appended automatically: PREFIX.VERSION.setup.exe,
-      # PREFIX.VERSION.zip and PREFIX.VERSION.inno-source.zip.
-      # Spaces and parentheses are also supported.
-      asset-prefix: 'Winamp.Song.Sender'
-
-      # Optional filename templates; omit to keep the default names.
-      # Available placeholders: {prefix} and {version}.
-      # installer-name-format: '{prefix}.{version}.setup.exe'
-      # archive-name-format: '{prefix}.{version}.zip'
-      # source-archive-name-format: '{prefix}.{version}.inno-source.zip'
+      # Use the caller's preferred filename convention.
+      asset-prefix: 'Winamp Song Sender'
+      installer-name-format: '{prefix} {version} SETUP.exe'
+      archive-name-format: '{prefix} {version} PORTABLE.zip'
+      source-archive-name-format: '{prefix} {version} INNO-SOURCE.zip'
       # Forward the publication mode selected in the Run workflow form.
       # Both modes always produce the installer and the application binaries ZIP.
       mode: ${{ inputs.mode }}
