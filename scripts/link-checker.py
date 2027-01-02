@@ -682,7 +682,7 @@ def main():
     parser.add_argument("--repository", default="")
     parser.add_argument("--scope", choices=("all-markdown", "readme-only"), default="readme-only")
     parser.add_argument("--include-archived", type=boolean, default=True)
-    parser.add_argument("--include-forks", type=boolean, default=True)
+    parser.add_argument("--include-forks", type=boolean, default=False)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     token = os.environ.pop("GH_TOKEN", None)

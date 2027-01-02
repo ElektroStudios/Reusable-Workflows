@@ -551,7 +551,7 @@ def main():
     parser.add_argument("--repository", default="")
     parser.add_argument("--mode", choices=("both", "history", "current"), default="both")
     parser.add_argument("--include-archived", type=boolean, default=True)
-    parser.add_argument("--include-forks", type=boolean, default=True)
+    parser.add_argument("--include-forks", type=boolean, default=False)
     parser.add_argument("--scanner", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()

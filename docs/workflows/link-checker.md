@@ -6,14 +6,14 @@ A read-only audit of public HTTP and HTTPS links in the current default branch o
 
 ## Run the audit
 
-Open **Actions > Link Checker > Run workflow**. The scheduled scan runs every Wednesday at 04:47 UTC (05:47 CET / 06:47 CEST in mainland Spain). Scheduled runs check only root README files by default, including forks and archived repositories.
+Open **Actions > Link Checker > Run workflow**. The scheduled scan runs every Wednesday at 04:47 UTC (05:47 CET / 06:47 CEST in mainland Spain). Scheduled runs check only root README files by default, including archived repositories but excluding forks.
 
 | Input | Default | Description |
 | --- | --- | --- |
 | repository | empty | Check every selected public repository, or enter one repository name to check only that repository. Named selection overrides fork and archive filters. |
 | scope | readme-only | Check only root README files. Choose all-markdown manually to include every tracked Markdown document (.md, .markdown, .mdown, .mkd), including nested and generated documentation. Large repositories may contain hundreds of thousands of URLs. |
 | include-archived | true | Include archived repositories in the global scan. |
-| include-forks | true | Include owned public forks in the global scan. |
+| include-forks | false | Include owned public forks in the global scan. |
 
 ## Read the report
 

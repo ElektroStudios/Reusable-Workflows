@@ -20,6 +20,7 @@ class LinkCheckerTests(unittest.TestCase):
         self.assertEqual(len(SCAN.select(entries, "", True, True)), 2)
         self.assertEqual(SCAN.select(entries, "fork", False, False), entries[1:])
         self.assertEqual(SCAN.select(entries, "", False, False), entries[:1])
+        self.assertEqual(SCAN.select(entries, "", True, False), entries[:1])
 
     def test_rendered_markdown_not_code_or_comments(self):
         source = """[Link](https://site.org/a_(b))

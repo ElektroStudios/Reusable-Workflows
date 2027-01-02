@@ -38,6 +38,10 @@ class SecretScanTests(unittest.TestCase):
         self.assertEqual(len(SCAN.select(repositories, "", True, False)), 101)
         self.assertEqual(len(SCAN.select(repositories, "", False, False)), 100)
         self.assertEqual(len(SCAN.select(repositories, "", True, True)), 102)
+        selected = SCAN.select(repositories, "", True, False)
+        self.assertEqual(len(selected), 101)
+        self.assertTrue(any(entry["archived"] for entry in selected))
+        self.assertFalse(any(entry["fork"] for entry in selected))
         self.assertEqual(SCAN.select(repositories, "archived", False, False)[0]["name"], "Archived")
         self.assertEqual(SCAN.select(repositories, "fork", False, False)[0]["name"], "Fork")
 

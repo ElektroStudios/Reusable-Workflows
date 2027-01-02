@@ -24,7 +24,7 @@ on:
       include-forks:
         description: Include owned forks when checking all repositories
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read
@@ -55,7 +55,7 @@ jobs:
           REPOSITORY: ${{ inputs.repository }}
           SCOPE: ${{ inputs.scope || 'readme-only' }}
           INCLUDE_ARCHIVED: ${{ github.event_name == 'schedule' && 'true' || format('{0}', inputs.include-archived) }}
-          INCLUDE_FORKS: ${{ github.event_name == 'schedule' && 'true' || format('{0}', inputs.include-forks) }}
+          INCLUDE_FORKS: ${{ github.event_name == 'schedule' && 'false' || format('{0}', inputs.include-forks) }}
         run: |
           set -euo pipefail
           python -B scripts/link-checker.py \
