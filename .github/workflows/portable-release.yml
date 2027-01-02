@@ -618,14 +618,24 @@ jobs:
                   raise ValueError('Incomplete package checksums.')
 
           def assemble(parts, preview, architectures, version, prefix):
-              if {p.name for p in parts.iterdir()} != {f'portable-part-{arch}' for arch in architectures}:
-                  raise ValueError('Unexpected or missing architecture artifacts.')
+              expected = {f'portable-part-{arch}' for arch in architectures}
+              actual = {p.name for p in parts.iterdir()}
+              # download-artifact extracts a single matching artifact directly into
+              # the destination, even when merge-multiple is false. Multiple
+              # artifacts are extracted into separate artifact-name directories.
+              if actual == expected and all((parts / name).is_dir() for name in expected):
+                  locations = {arch: parts / f'portable-part-{arch}' for arch in architectures}
+              elif len(architectures) == 1 and actual == {'assets', 'metadata', 'release-notes.md', 'SHA256SUMS.txt'}:
+                  locations = {architectures[0]: parts}
+              else:
+                  raise ValueError(f'Unexpected or missing architecture artifacts. '
+                                   f'Expected {sorted(expected)} or a single flat package; found {sorted(actual)}.')
               (preview / 'assets').mkdir(parents=True)
               (preview / 'metadata').mkdir()
               notes = None
               reports = []
               for arch in architectures:
-                  part = parts / f'portable-part-{arch}'
+                  part = locations[arch]
                   name = f'{prefix} {version} {arch} PORTABLE.zip'
                   verify_part(part, name)
                   body = (part / 'release-notes.md').read_text(encoding='utf-8')

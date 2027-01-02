@@ -79,6 +79,39 @@ class PortableTests(unittest.TestCase):
             f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(part).as_posix()}\n" for p in files), encoding="utf-8")
         return part
 
+    def test_assemble_single_flat_artifact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Match the layout produced by download-artifact when only one artifact matches.
+            part = self.make_part(root, "AnyCPU")
+            parts = part.rename(root / "parts")
+            preview = root / "preview"
+            body = ASSEMBLE["assemble"](parts, preview, ["AnyCPU"], "1.2.3", "My App")
+            self.assertEqual(sorted(p.name for p in (preview / "assets").iterdir()),
+                             ["My App 1.2.3 AnyCPU PORTABLE.zip"])
+            self.assertIn("not configured", body)
+            self.assertTrue((preview / "metadata/AnyCPU/SBOM.spdx.json").is_file())
+            self.assertTrue((preview / "SHA256SUMS.txt").is_file())
+
+    def test_reject_invalid_flat_artifacts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            parts = self.make_part(root, "x86").rename(root / "parts")
+            # A flat artifact cannot satisfy a multi-architecture request.
+            with self.assertRaisesRegex(ValueError, "missing architecture"):
+                ASSEMBLE["assemble"](parts, root / "preview1", ["x86", "x64"], "1.2.3", "My App")
+            # A flat artifact must contain the expected architecture's ZIP.
+            with self.assertRaisesRegex(ValueError, "Unexpected package contents"):
+                ASSEMBLE["assemble"](parts, root / "preview2", ["AnyCPU"], "1.2.3", "My App")
+            # The same checksum validation applies to the flat layout.
+            (parts / "assets/My App 1.2.3 x86 PORTABLE.zip").write_bytes(b"tampered")
+            with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
+                ASSEMBLE["assemble"](parts, root / "preview3", ["x86"], "1.2.3", "My App")
+            # Reject unknown top-level content instead of silently ignoring it.
+            (parts / "unexpected.txt").write_text("extra", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing architecture"):
+                ASSEMBLE["assemble"](parts, root / "preview4", ["x86"], "1.2.3", "My App")
+
     def test_assemble_multiple_architectures(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
