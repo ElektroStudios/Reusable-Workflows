@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -147,13 +148,23 @@ https://site.org/fenced
         urls = ["https://a.org/" + str(i) for i in range(10)] + ["https://b.org/1", "https://c.org/1"]
         messages = []
         calls = []
+        lock = threading.Lock()
+        first_wave = threading.Barrier(3, timeout=10)
+
         def check(url):
-            calls.append(url)
+            with lock:
+                calls.append(url)
+                initial = len(calls) <= first_wave.parties
+            # Keep the first wave in flight until all three workers have started.
+            # Otherwise a fast check can finish before another worker even starts.
+            if initial:
+                first_wave.wait()
             return "ok", "200"
+
         results = SCAN.check_urls(urls, checker=check, workers=3, per_host=1, emit=messages.append)
         self.assertEqual(set(results), set(urls))
-        self.assertIn("https://b.org/1", calls[:3])
-        self.assertIn("https://c.org/1", calls[:3])
+        self.assertCountEqual(calls, urls)
+        self.assertCountEqual(calls[:3], ["https://a.org/0", "https://b.org/1", "https://c.org/1"])
         self.assertIn("12/12 (100.0%)", messages[-1])
         self.assertIn("reachable: 12", messages[-1])
 
