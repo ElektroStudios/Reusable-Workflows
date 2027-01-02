@@ -1,0 +1,825 @@
+name: Portable Release
+
+on:
+  workflow_call:
+    inputs:
+      changelog-path:
+        description: Repository-relative UTF-8 changelog.
+        type: string
+        required: true
+      executable:
+        description: Main Windows binary, relative to each architecture's application artifact directory.
+        type: string
+        required: true
+      asset-prefix:
+        description: Product name used in release asset filenames.
+        type: string
+        required: true
+      expected-version:
+        description: Normalized version validated by Release Preflight.
+        type: string
+        required: true
+      architectures:
+        description: JSON array of unique architecture names (AnyCPU, x86, x64, ARM64).
+        type: string
+        default: '["AnyCPU"]'
+      artifact-name:
+        description: Application artifact containing one directory per selected architecture.
+        type: string
+        default: application
+      remove-dotnet-development-files:
+        type: boolean
+        default: true
+      attest-artifacts:
+        description: Enable GitHub provenance and per-package SPDX attestations.
+        type: boolean
+        default: false
+      mode:
+        description: build-only or draft.
+        type: string
+        default: build-only
+      require-virustotal:
+        description: Fail if the caller does not provide VT_API_KEY.
+        type: boolean
+        default: false
+    secrets:
+      VT_API_KEY:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      architectures: ${{ steps.inputs.outputs.architectures }}
+    steps:
+      - name: Validate portable release configuration
+        id: inputs
+        shell: python
+        env:
+          ARCHITECTURES: ${{ inputs.architectures }}
+          VERSION: ${{ inputs.expected-version }}
+          MODE: ${{ inputs.mode }}
+          ASSET_PREFIX: ${{ inputs.asset-prefix }}
+          EXECUTABLE: ${{ inputs.executable }}
+        run: |
+          import json
+          import os
+          import re
+          from pathlib import Path, PurePosixPath
+
+          def validate(architectures, version, mode, prefix, executable):
+              if (not isinstance(architectures, list) or not architectures
+                      or any(not isinstance(item, str) or item not in ('AnyCPU', 'x86', 'x64', 'ARM64')
+                             for item in architectures) or len(set(architectures)) != len(architectures)):
+                  raise ValueError('Expected a nonempty JSON array of unique supported architectures.')
+              if not re.fullmatch(r'(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2,3}', version):
+                  raise ValueError('Expected a normalized numeric preflight version.')
+              if len(version.split('.')) == 4 and version.endswith('.0'):
+                  raise ValueError('Preflight version must not have a redundant fourth zero component.')
+              if mode not in ('build-only', 'draft'):
+                  raise ValueError('Invalid publication mode.')
+              if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 ._()-]*', prefix)
+                      or prefix.endswith((' ', '.')) or len(prefix) + len(version) + 22 > 255
+                      or re.fullmatch(r'CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]', prefix.split('.')[0].rstrip(' '), re.I)):
+                  raise ValueError('Invalid asset prefix.')
+              path = PurePosixPath(executable.replace('\\', '/'))
+              if (not path.parts or path.is_absolute() or '..' in path.parts or ':' in executable
+                      or path.suffix.lower() not in ('.exe', '.dll')):
+                  raise ValueError('Expected a relative main Windows executable or DLL path.')
+              return architectures
+
+          if __name__ == '__main__':
+              architectures = validate(json.loads(os.environ['ARCHITECTURES']), os.environ['VERSION'],
+                                       os.environ['MODE'], os.environ['ASSET_PREFIX'], os.environ['EXECUTABLE'])
+              with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as output:
+                  print('architectures=' + json.dumps(architectures, separators=(',', ':')), file=output)
+
+  prepare:
+    needs: validate
+    runs-on: windows-2022
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      # Keep the VirusTotal requests for multiple architectures sequential.
+      max-parallel: 1
+      matrix:
+        architecture: ${{ fromJSON(needs.validate.outputs.architectures) }}
+    permissions:
+      contents: read
+    steps:
+      - name: Check VirusTotal configuration
+        id: vt_config
+        shell: python
+        env:
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+          REQUIRE_VIRUSTOTAL: ${{ inputs.require-virustotal }}
+        run: |
+          import os
+          from pathlib import Path
+
+          enabled = bool(os.environ['VT_API_KEY'].strip())
+          if not enabled and os.environ['REQUIRE_VIRUSTOTAL'].lower() == 'true':
+              raise ValueError('VT_API_KEY is missing. Create the repository Actions secret and forward it to the reusable release workflow.')
+          with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as output:
+              print(f'enabled={str(enabled).lower()}', file=output)
+          if not enabled:
+              with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8') as summary:
+                  print('## VirusTotal: not configured (no reports generated)', file=summary)
+              print('::notice::VirusTotal not configured. No files were submitted.')
+
+      - name: Checkout application source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+
+      - name: Download application artifact
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: ${{ runner.temp }}/portable-build
+
+      - name: Select architecture and validate compiled binary
+        id: version
+        shell: pwsh
+        env:
+          ARCHITECTURE: ${{ matrix.architecture }}
+          EXE_PATH: ${{ inputs.executable }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'release-work'
+          New-Item -ItemType Directory -Path $work | Out-Null
+          $source = Join-Path (Join-Path $env:RUNNER_TEMP 'portable-build') $env:ARCHITECTURE
+          if (-not (Test-Path -LiteralPath $source -PathType Container)) { throw "Missing application directory: $source" }
+          $app = Join-Path $work 'application'
+          Move-Item -LiteralPath $source -Destination $app
+          $exe = [IO.Path]::GetFullPath((Join-Path $app $env:EXE_PATH))
+          if (-not $exe.StartsWith($app + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -or
+              -not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Invalid main binary: $exe" }
+          Add-Type -AssemblyName System.Reflection.Metadata
+          $stream = [IO.File]::OpenRead($exe)
+          try {
+              $reader = [System.Reflection.PortableExecutable.PEReader]::new($stream)
+              try {
+                  $headers = $reader.PEHeaders
+                  if ($null -eq $headers.PEHeader) { throw 'Main binary has no PE header.' }
+                  $actual = switch ($headers.CoffHeader.Machine.ToString()) {
+                      'I386' { 'x86' }
+                      'Amd64' { 'x64' }
+                      'Arm64' { 'ARM64' }
+                      default { throw 'Unsupported main binary architecture.' }
+                  }
+                  if ($actual -eq 'x86' -and $null -ne $headers.CorHeader) {
+                      $flags = [int]$headers.CorHeader.Flags
+                      if (($flags -band 1) -ne 0 -and ($flags -band 2) -eq 0 -and ($flags -band 0x20000) -eq 0) {
+                          $actual = 'AnyCPU'
+                      }
+                  }
+                  if ($actual -cne $env:ARCHITECTURE) { throw "Expected $env:ARCHITECTURE; compiled binary is $actual." }
+              } finally {
+                  $reader.Dispose()
+              }
+          } finally {
+              $stream.Dispose()
+          }
+          $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+          if ([string]::IsNullOrWhiteSpace($info.FileVersion)) { throw 'Main binary file version is missing.' }
+          "version=$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).$($info.FilePrivatePart)" >> $env:GITHUB_OUTPUT
+
+      - name: Extract release notes and package portable files
+        id: prepare
+        shell: python
+        env:
+          FILE_VERSION: ${{ steps.version.outputs.version }}
+          EXPECTED_VERSION: ${{ inputs.expected-version }}
+          CHANGELOG_PATH: ${{ inputs.changelog-path }}
+          ASSET_PREFIX: ${{ inputs.asset-prefix }}
+          ARCHITECTURE: ${{ matrix.architecture }}
+          REMOVE_DOTNET_DEVELOPMENT_FILES: ${{ inputs.remove-dotnet-development-files }}
+        run: |
+          import os
+          import re
+          import zipfile
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+
+          def require(condition, message):
+              if not condition:
+                  raise ValueError(message)
+
+
+          def normalized_version(value):
+              parts = value.split('.')
+              require(len(parts) in (3, 4) and all(re.fullmatch(r'0|[1-9][0-9]*', p) for p in parts),
+                      f'Invalid numeric version: {value}')
+              return '.'.join(parts[:3]) if len(parts) == 4 and parts[-1] == '0' else value
+
+
+          def changelog_section(text, version):
+              # Match the version token, not arbitrary numbers elsewhere in a heading.
+              pattern = re.compile(r'^\s{0,3}(#{1,6})[ \t]+(?:version[ \t]+)?\[?v?(\d+\.\d+(?:\.\d+){0,2})\]?(?=$|[ \t(])', re.I)
+              heading = re.compile(r'^\s{0,3}(#{1,6})[ \t]+\S')
+              fence = re.compile(r'^\s{0,3}(`{3,}|~{3,})')
+              lines = text.splitlines(keepends=True)
+              headings, matches = [], []
+              active = None
+              for index, line in enumerate(lines):
+                  f = fence.match(line)
+                  if f:
+                      mark = f.group(1)
+                      if active is None:
+                          active = mark
+                      elif mark[0] == active[0] and len(mark) >= len(active) and not line[f.end():].strip():
+                          active = None
+                      continue
+                  if active is not None:
+                      continue
+                  h = heading.match(line)
+                  if h:
+                      headings.append((index, len(h.group(1))))
+                  m = pattern.match(line)
+                  if m:
+                      # Accept legacy major.minor headings for major.minor.0 only.
+                      # This affects changelog matching, not the distribution version.
+                      token = m.group(2)
+                      if token.count('.') == 1:
+                          token += '.0'
+                      if normalized_version(token) == version:
+                          matches.append((index, len(m.group(1))))
+              require(len(matches) == 1, f'Expected exactly one changelog section for {version}; found {len(matches)}.')
+              start, level = matches[0]
+              end = next((i for i, depth in headings if i > start and depth <= level), len(lines))
+              body = ''.join(lines[start + 1:end]).strip()
+              require(any(line.strip() and not heading.match(line) and not re.fullmatch(r'\s*[-*_]{3,}\s*', line)
+                          for line in body.splitlines()), f'Changelog section {version} has no content.')
+              return body + '\n'
+
+
+          def remove_development_files(app):
+              # Match assembly documentation by filename, even if its XML is malformed.
+              # Preserve unrelated XML data and runtime configuration files.
+              files = sorted(path for path in app.rglob('*') if path.is_file())
+              assembly_docs = {path.with_suffix('.xml').as_posix().casefold()
+                               for path in files if path.suffix.casefold() in ('.exe', '.dll')}
+              for path in files:
+                  suffix = path.suffix.casefold()
+                  remove = suffix == '.pdb' or (suffix == '.xml' and path.as_posix().casefold() in assembly_docs)
+                  if suffix == '.xml' and not remove:
+                      try:
+                          root = ET.parse(path).getroot()
+                      except ET.ParseError:
+                          # Preserve malformed XML that does not accompany an assembly.
+                          continue
+                      remove = root.tag == 'doc' and (
+                          root.find('assembly/name') is not None or
+                          root.find('members') is not None
+                      )
+                  if remove:
+                      print(f'Excluded development file: {path.relative_to(app)}')
+                      path.unlink()
+
+
+          def write_application_zip(app, destination):
+              with zipfile.ZipFile(destination, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+                  for path in sorted(app.rglob('*')):
+                      if path.is_file():
+                          archive.write(path, path.relative_to(app).as_posix())
+
+
+          def validate_filename(value, label):
+              # Restrict names to safe Windows filenames and single-line workflow outputs.
+              require(len(value) <= 255 and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 ._()-]*', value)
+                      and not value.endswith((' ', '.')), f'Invalid {label}: {value!r}')
+              reserved = re.fullmatch(r'CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]', value.split('.')[0].rstrip(' '), re.I)
+              require(not reserved, f'Reserved Windows filename: {value!r}')
+
+
+          def format_filename(template, prefix, version, extension):
+              # Only the two documented literal placeholders are supported.
+              # Reject unresolved placeholders, path separators and invalid extensions.
+              name = template.replace('{prefix}', prefix).replace('{version}', version)
+              validate_filename(name, 'distribution filename')
+              require(name.lower().endswith(extension) and len(name) > len(extension),
+                      f'Expected a {extension} filename: {name!r}')
+              return name
+
+
+          def main():
+              workspace = Path(os.environ['GITHUB_WORKSPACE'])
+              work = Path(os.environ['RUNNER_TEMP']) / 'release-work'
+              app = work / 'application'
+              assets = work / 'assets'
+              assets.mkdir()
+              version = normalized_version(os.environ['FILE_VERSION'])
+              expected = os.environ['EXPECTED_VERSION']
+              require(version == expected, f'Built version {version} does not match preflight version {expected}.')
+              notes = changelog_section((workspace / os.environ['CHANGELOG_PATH']).read_text(encoding='utf-8-sig'), version)
+              (work / 'release-notes.md').write_text(notes, encoding='utf-8')
+              name = format_filename('{prefix} {version} ' + os.environ['ARCHITECTURE'] + ' PORTABLE.zip',
+                                     os.environ['ASSET_PREFIX'], version, '.zip')
+              if os.environ['REMOVE_DOTNET_DEVELOPMENT_FILES'].lower() == 'true':
+                  remove_development_files(app)
+              archive_path = assets / name
+              write_application_zip(app, archive_path)
+              with zipfile.ZipFile(archive_path) as archive:
+                  require(bool(archive.namelist()) and archive.testzip() is None, 'Portable ZIP is empty or corrupt.')
+              with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+                  print(f'version={version}', f'archive-name={name}', sep='\n', file=output)
+
+          if __name__ == '__main__':
+              main()
+
+      - name: Download resolved dependency metadata
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: release-dependencies
+          path: ${{ runner.temp }}/release-dependencies
+
+      - name: Generate distribution file inventory
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.Reflection.Metadata
+          $work = Join-Path $env:RUNNER_TEMP 'release-work'
+          $metadata = Join-Path $work 'metadata'
+          New-Item -ItemType Directory -Path $metadata -Force | Out-Null
+          $app = Join-Path $work 'application'
+          $files = @(Get-ChildItem -LiteralPath $app -Recurse -File -Force | Sort-Object FullName)
+          if ($files.Count -eq 0) { throw 'Application inventory is empty.' }
+
+          $inventory = @(
+              foreach ($file in $files) {
+                  $machine = $null
+                  $architecture = $null
+                  $fileVersion = $null
+                  $productVersion = $null
+                  $stream = [IO.File]::OpenRead($file.FullName)
+                  try {
+                      if ($stream.Length -ge 2 -and $stream.ReadByte() -eq 77 -and $stream.ReadByte() -eq 90) {
+                          $stream.Position = 0
+                          $reader = [System.Reflection.PortableExecutable.PEReader]::new($stream)
+                          try {
+                              $headers = $reader.PEHeaders
+                              if ($null -ne $headers.PEHeader) {
+                                  $machine = $headers.CoffHeader.Machine.ToString()
+                                  $architecture = switch ($machine) {
+                                      'I386' { 'x86' }
+                                      'Amd64' { 'x64' }
+                                      'Arm64' { 'ARM64' }
+                                      'ArmThumb2' { 'ARM32' }
+                                      default { $machine }
+                                  }
+                                  if ($machine -eq 'I386' -and $null -ne $headers.CorHeader) {
+                                      $flags = [int]$headers.CorHeader.Flags
+                                      if (($flags -band 1) -ne 0) {
+                                          if (($flags -band 0x20000) -ne 0) { $architecture = 'AnyCPU (prefer x86)' }
+                                          elseif (($flags -band 2) -eq 0) { $architecture = 'AnyCPU' }
+                                      }
+                                  }
+                                  $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($file.FullName)
+                                  $fileVersion = $info.FileVersion
+                                  $productVersion = $info.ProductVersion
+                              }
+                          } catch [System.BadImageFormatException] {
+                              $architecture = 'Unrecognized PE'
+                          } finally {
+                              $reader.Dispose()
+                          }
+                      }
+                  } finally {
+                      $stream.Dispose()
+                  }
+                  [ordered]@{
+                      path = [IO.Path]::GetRelativePath($app, $file.FullName).Replace('\', '/')
+                      sizeBytes = $file.Length
+                      sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+                      machine = $machine
+                      architecture = $architecture
+                      fileVersion = $fileVersion
+                      productVersion = $productVersion
+                  }
+              }
+          )
+          $report = [ordered]@{
+              schemaVersion = 1
+              repository = $env:GITHUB_REPOSITORY
+              commit = $env:GITHUB_SHA
+              version = $env:VERSION
+              files = $inventory
+          }
+          $report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $metadata 'FILE-INVENTORY.json') -Encoding utf8NoBOM
+          "Inventoried $($inventory.Count) distribution files." >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Install .NET 8 SDK for SBOM tool
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Generate SPDX SBOM
+        timeout-minutes: 15
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.prepare.outputs.version }}
+          ASSET_PREFIX: ${{ inputs.asset-prefix }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'release-work'
+          $dependencies = Join-Path $env:RUNNER_TEMP 'release-dependencies'
+          $metadata = Join-Path $work 'metadata'
+          # Restore only dependency metadata, never binaries, into the checked-out source tree.
+          foreach ($file in Get-ChildItem -LiteralPath $dependencies -Recurse -File) {
+              if ($file.Name -ne 'project.assets.json') { continue }
+              $relative = [IO.Path]::GetRelativePath($dependencies, $file.FullName)
+              $destination = Join-Path $env:GITHUB_WORKSPACE $relative
+              if (Test-Path -LiteralPath $destination) {
+                  if ((Get-FileHash -LiteralPath $destination).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
+                      throw "Dependency metadata would overwrite a different source file: $relative"
+                  }
+                  continue
+              }
+              New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
+              Copy-Item -LiteralPath $file.FullName -Destination $destination
+          }
+          $tools = Join-Path $env:RUNNER_TEMP 'sbom-tools'
+          $manifest = Join-Path $env:RUNNER_TEMP 'sbom-manifest'
+          New-Item -ItemType Directory -Path $manifest -Force | Out-Null
+          Push-Location -LiteralPath $env:RUNNER_TEMP
+          try {
+              $nugetConfig = Join-Path $env:RUNNER_TEMP 'sbom-nuget.config'
+              Set-Content -LiteralPath $nugetConfig -Value '<configuration><packageSources><clear/><add key="nuget.org" value="https://api.nuget.org/v3/index.json"/></packageSources></configuration>' -Encoding utf8NoBOM
+              & dotnet tool install Microsoft.Sbom.DotNetTool --version 4.1.13 --tool-path $tools --configfile $nugetConfig
+              if ($LASTEXITCODE -ne 0) { throw "SBOM tool installation failed: $LASTEXITCODE" }
+              & (Join-Path $tools 'sbom-tool.exe') generate -b (Join-Path $work 'application') -bc $env:GITHUB_WORKSPACE -pn $env:ASSET_PREFIX -pv $env:VERSION -ps 'ElektroStudios' -nsb "https://github.com/$env:GITHUB_REPOSITORY" -mi SPDX:2.2 -m $manifest
+              if ($LASTEXITCODE -ne 0) { throw "SBOM generation failed: $LASTEXITCODE" }
+          } finally {
+              Pop-Location
+          }
+          $documents = @(Get-ChildItem -LiteralPath $manifest -Recurse -File -Filter 'manifest.spdx.json')
+          if ($documents.Count -ne 1) { throw 'Expected exactly one SPDX SBOM.' }
+          $sbom = Get-Content -LiteralPath $documents[0].FullName -Raw | ConvertFrom-Json
+          if ($sbom.spdxVersion -ne 'SPDX-2.2' -or @($sbom.files).Count -eq 0) {
+              throw 'Invalid or empty SPDX file inventory.'
+          }
+          Copy-Item -LiteralPath $documents[0].FullName -Destination (Join-Path $metadata 'SBOM.spdx.json')
+          'Generated SPDX SBOM (distribution files and detected source dependencies).' >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Check VirusTotal upload size
+        id: vt_size
+        if: steps.vt_config.outputs.enabled == 'true'
+        shell: python
+        env:
+          ARCHIVE_NAME: ${{ steps.prepare.outputs.archive-name }}
+        run: |
+          import os
+          from pathlib import Path
+
+          path = Path(os.environ['RUNNER_TEMP']) / 'release-work' / 'assets' / os.environ['ARCHIVE_NAME']
+          size = path.stat().st_size
+          allowed = size <= 681_574_399
+          with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as output:
+              print(f'archive_allowed={str(allowed).lower()}', f'archive_bytes={size}', sep='\n', file=output)
+          if not allowed:
+              print(f'::warning::VirusTotal upload skipped for {path.name}: {size} bytes exceeds the conservative upload limit of 681,574,399 bytes.')
+
+      - name: Scan portable archive with VirusTotal
+        id: vt_archive
+        if: steps.vt_size.outputs.archive_allowed == 'true'
+        continue-on-error: true
+        timeout-minutes: 15
+        uses: crazy-max/ghaction-virustotal@e338d7743af4267f083fbdbe7e7989b67479629b
+        with:
+          vt_api_key: ${{ secrets.VT_API_KEY }}
+          request_rate: 4
+          reuse_existing_report: true
+          update_release_body: false
+          summary: false
+          files: ${{ runner.temp }}/release-work/assets/${{ steps.prepare.outputs.archive-name }}
+
+      - name: Record VirusTotal report and package checksums
+        shell: python
+        env:
+          VT_ENABLED: ${{ steps.vt_config.outputs.enabled }}
+          VT_ALLOWED: ${{ steps.vt_size.outputs.archive_allowed }}
+          VT_BYTES: ${{ steps.vt_size.outputs.archive_bytes }}
+          VT_OUTCOME: ${{ steps.vt_archive.outcome }}
+          VT_ANALYSIS: ${{ steps.vt_archive.outputs.analysis }}
+          ARCHIVE_NAME: ${{ steps.prepare.outputs.archive-name }}
+        run: |
+          import hashlib
+          import json
+          import os
+          from pathlib import Path, PureWindowsPath
+          from urllib.parse import urlsplit
+
+          def report_url(analysis, expected_name):
+              # Each action processes one file, so an incomplete scan cannot discard the other report.
+              path, separator, url = analysis.partition('=')
+              if not separator or PureWindowsPath(path).name != expected_name:
+                  return None
+              if any(c.isspace() or c in '<>(),' for c in url):
+                  return None
+              try:
+                  parsed = urlsplit(url)
+              except ValueError:
+                  return None
+              if (parsed.scheme != 'https' or parsed.netloc != 'www.virustotal.com'
+                      or not parsed.path.startswith(('/gui/file/', '/gui/file-analysis/'))
+                      or parsed.path.rstrip('/') in ('/gui/file', '/gui/file-analysis')):
+                  return None
+              return url
+
+          work = Path(os.environ['RUNNER_TEMP']) / 'release-work'
+          name = os.environ['ARCHIVE_NAME']
+          report = {'name': name}
+          if os.environ['VT_ENABLED'] != 'true':
+              report['status'] = 'not-configured'
+          elif os.environ['VT_ALLOWED'] == 'false':
+              report.update(status='oversized', bytes=int(os.environ['VT_BYTES']))
+          else:
+              url = report_url(os.environ['VT_ANALYSIS'], name)
+              if url and os.environ['VT_OUTCOME'] == 'success':
+                  report.update(status='available', url=url)
+              else:
+                  report['status'] = 'failed'
+                  print(f'::warning::VirusTotal scan did not complete successfully for {name}.')
+          (work / 'metadata' / 'VIRUSTOTAL.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+          files = sorted([*work.joinpath('assets').iterdir(), *work.joinpath('metadata').iterdir(), work / 'release-notes.md'])
+          with (work / 'SHA256SUMS.txt').open('w', encoding='utf-8', newline='\n') as output:
+              for path in files:
+                  with path.open('rb') as stream:
+                      print(f'{hashlib.file_digest(stream, "sha256").hexdigest()}  {path.relative_to(work).as_posix()}', file=output)
+
+      - name: Upload architecture package and metadata
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: portable-part-${{ matrix.architecture }}
+          path: |
+            ${{ runner.temp }}/release-work/assets/
+            ${{ runner.temp }}/release-work/metadata/
+            ${{ runner.temp }}/release-work/release-notes.md
+            ${{ runner.temp }}/release-work/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  preview:
+    needs: [validate, prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Download all prepared architectures
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: portable-part-*
+          path: ${{ runner.temp }}/portable-parts
+
+      - name: Verify and assemble the complete release preview
+        id: assemble
+        shell: python
+        env:
+          ARCHITECTURES: ${{ needs.validate.outputs.architectures }}
+          VERSION: ${{ inputs.expected-version }}
+          ASSET_PREFIX: ${{ inputs.asset-prefix }}
+        run: |
+          import hashlib
+          import json
+          import os
+          import re
+          import shutil
+          from pathlib import Path
+
+          def digest(path):
+              with path.open('rb') as stream:
+                  return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+          def verify_part(part, name):
+              expected = {f'assets/{name}', 'metadata/FILE-INVENTORY.json',
+                          'metadata/SBOM.spdx.json', 'metadata/VIRUSTOTAL.json', 'release-notes.md'}
+              actual = {p.relative_to(part).as_posix() for p in part.rglob('*') if p.is_file()}
+              if actual != expected | {'SHA256SUMS.txt'}:
+                  raise ValueError(f'Unexpected package contents: {part.name}')
+              found = set()
+              for line in (part / 'SHA256SUMS.txt').read_text(encoding='utf-8').splitlines():
+                  match = re.fullmatch(r'([0-9a-f]{64})  (.+)', line)
+                  if not match or match[2] not in expected or match[2] in found:
+                      raise ValueError(f'Invalid checksum entry: {line}')
+                  if digest(part / match[2]) != match[1]:
+                      raise ValueError(f'Checksum mismatch: {match[2]}')
+                  found.add(match[2])
+              if found != expected:
+                  raise ValueError('Incomplete package checksums.')
+
+          def assemble(parts, preview, architectures, version, prefix):
+              if {p.name for p in parts.iterdir()} != {f'portable-part-{arch}' for arch in architectures}:
+                  raise ValueError('Unexpected or missing architecture artifacts.')
+              (preview / 'assets').mkdir(parents=True)
+              (preview / 'metadata').mkdir()
+              notes = None
+              reports = []
+              for arch in architectures:
+                  part = parts / f'portable-part-{arch}'
+                  name = f'{prefix} {version} {arch} PORTABLE.zip'
+                  verify_part(part, name)
+                  body = (part / 'release-notes.md').read_text(encoding='utf-8')
+                  if notes is not None and notes != body:
+                      raise ValueError('Release notes differ between architectures.')
+                  notes = body
+                  shutil.copy2(part / 'assets' / name, preview / 'assets' / name)
+                  shutil.copytree(part / 'metadata', preview / 'metadata' / arch)
+                  report = json.loads((part / 'metadata' / 'VIRUSTOTAL.json').read_text(encoding='utf-8'))
+                  if report.get('name') != name or report.get('status') not in ('available', 'not-configured', 'oversized', 'failed'):
+                      raise ValueError('Invalid VirusTotal report metadata.')
+                  reports.append(report)
+              lines = []
+              available = [r for r in reports if r['status'] == 'available']
+              if len(available) == len(reports):
+                  lines.extend(['| File | Report |', '|---|---|'])
+                  lines.extend(f"| **{r['name']}** | 🔗 [View report](<{r['url']}>) |" for r in available)
+              else:
+                  if any(r['status'] == 'not-configured' for r in reports):
+                      lines.extend(['> [!NOTE]', '>', '> VirusTotal reports are unavailable because automated scanning was not configured for this build.'])
+                  oversized = [r for r in reports if r['status'] == 'oversized']
+                  if oversized:
+                      if lines:
+                          lines.append('')
+                      lines.extend(['> [!NOTE]', '>', '> VirusTotal reports are unavailable for the following files because they exceed the conservative upload limit of 681,574,399 bytes per file.'])
+                      lines.extend(f"> - **{r['name']}** ({r['bytes']:,} bytes)" for r in oversized)
+                  if any(r['status'] == 'failed' for r in reports):
+                      if lines:
+                          lines.append('')
+                      lines.extend(['> [!NOTE]', '>', '> VirusTotal reports are currently unavailable for one or more files because the automated GitHub Actions scan could not be completed successfully.'])
+                  if available:
+                      lines.extend(['', '*Available VirusTotal reports:*', ''])
+                      lines.extend(f"- **{r['name']}**: 🔗 [View report](<{r['url']}>)" for r in available)
+              notice = (
+                  '> [!NOTE]\n'
+                  '>\n'
+                  '> VirusTotal reports are shared for transparency whenever available.\n'
+                  '> If any antivirus detections are reported, they are false positives.\n'
+                  '> If you are unsure, simply do not download or run the file(s).'
+              )
+              body = notes.rstrip() + '\n\n## 🛡️ VirusTotal reports\n\n' + '\n'.join(lines) + '\n\n' + notice + '\n'
+              (preview / 'release-notes.md').write_text(body, encoding='utf-8')
+              files = sorted(p for p in preview.rglob('*') if p.is_file())
+              with (preview / 'SHA256SUMS.txt').open('w', encoding='utf-8', newline='\n') as output:
+                  for path in files:
+                      print(f'{digest(path)}  {path.relative_to(preview).as_posix()}', file=output)
+              return body
+
+          if __name__ == '__main__':
+              root = Path(os.environ['RUNNER_TEMP'])
+              body = assemble(root / 'portable-parts', root / 'release-preview',
+                              json.loads(os.environ['ARCHITECTURES']), os.environ['VERSION'], os.environ['ASSET_PREFIX'])
+              with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8') as summary:
+                  print(f"## Release {os.environ['VERSION']}\nSource commit: {os.environ['GITHUB_SHA']}\n\n{body}", file=summary)
+
+      - name: Upload complete release preview
+        id: upload_preview
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: release-preview-${{ inputs.expected-version }}
+          path: ${{ runner.temp }}/release-preview/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Add download link to summary
+        shell: bash
+        env:
+          ARTIFACT_URL: ${{ steps.upload_preview.outputs.artifact-url }}
+        run: |
+          set -euo pipefail
+          test -n "$ARTIFACT_URL"
+          printf '\n### Downloads\n\n**[Download release preview](%s)**\n\nIncludes all portable ZIPs, checksums, release notes, file inventories and SPDX SBOMs. Available for 7 days.\n' "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
+
+  attest:
+    if: inputs.attest-artifacts
+    needs: [validate, preview]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        architecture: ${{ fromJSON(needs.validate.outputs.architectures) }}
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Download verified release preview
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: release-preview-${{ inputs.expected-version }}
+          path: ${{ runner.temp }}/release-preview
+      - name: Verify distribution checksums
+        shell: bash
+        working-directory: ${{ runner.temp }}/release-preview
+        run: sha256sum --strict --check SHA256SUMS.txt
+      - name: Attest portable ZIP provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release-preview/assets/${{ inputs.asset-prefix }} ${{ inputs.expected-version }} ${{ matrix.architecture }} PORTABLE.zip
+      - name: Attest portable ZIP SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release-preview/assets/${{ inputs.asset-prefix }} ${{ inputs.expected-version }} ${{ matrix.architecture }} PORTABLE.zip
+          sbom-path: ${{ runner.temp }}/release-preview/metadata/${{ matrix.architecture }}/SBOM.spdx.json
+
+  draft:
+    if: always() && !cancelled() && inputs.mode == 'draft' && needs.preview.result == 'success' && (needs.attest.result == 'success' || (!inputs.attest-artifacts && needs.attest.result == 'skipped'))
+    needs: [validate, preview, attest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    concurrency:
+      group: portable-draft-${{ github.repository }}-${{ inputs.expected-version }}
+      cancel-in-progress: false
+    steps:
+      - name: Download verified release preview
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: release-preview-${{ inputs.expected-version }}
+          path: ${{ runner.temp }}/release-preview
+      - name: Verify distribution checksums
+        shell: bash
+        working-directory: ${{ runner.temp }}/release-preview
+        run: sha256sum --strict --check SHA256SUMS.txt
+      - name: Create draft release
+        id: publish
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.expected-version }}
+          ASSET_PREFIX: ${{ inputs.asset-prefix }}
+          ARCHITECTURES: ${{ needs.validate.outputs.architectures }}
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+          import urllib.request
+          from pathlib import Path
+
+          def require(condition, message):
+              if not condition:
+                  raise ValueError(message)
+
+
+          def normalized_version(value):
+              parts = value.split('.')
+              require(len(parts) in (3, 4) and all(re.fullmatch(r'0|[1-9][0-9]*', p) for p in parts),
+                      f'Invalid numeric version: {value}')
+              return '.'.join(parts[:3]) if len(parts) == 4 and parts[-1] == '0' else value
+
+
+          def existing_versions(repo, token):
+              api = os.environ.get('GITHUB_API_URL', 'https://api.github.com')
+              result = set()
+              for endpoint, key in (('tags', 'name'), ('releases', 'tag_name')):
+                  page = 1
+                  while True:
+                      url = f'{api}/repos/{repo}/{endpoint}?per_page=100&page={page}'
+                      request = urllib.request.Request(url, headers={'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28'})
+                      with urllib.request.urlopen(request, timeout=30) as response:
+                          entries = json.load(response)
+                      require(isinstance(entries, list), f'Unexpected {endpoint} API response.')
+                      for entry in entries:
+                          match = re.fullmatch(r'v?(\d+\.\d+(?:\.\d+){0,2})', entry[key], re.I)
+                          if match:
+                              value = match.group(1)
+                              try:
+                                  result.add(normalized_version(value + '.0' if value.count('.') == 1 else value))
+                              except ValueError:
+                                  pass  # Ignore unrelated noncanonical historical tags.
+                      if len(entries) < 100:
+                          break
+                      page += 1
+              return result
+
+
+          def main():
+              version = os.environ['VERSION']
+              repo = os.environ['GITHUB_REPOSITORY']
+              require(version not in existing_versions(repo, os.environ['GH_TOKEN']), f'Tag or release already exists for {version}.')
+              preview = Path(os.environ['RUNNER_TEMP']) / 'release-preview'
+              prefix = os.environ['ASSET_PREFIX']
+              assets = [preview / 'assets' / f'{prefix} {version} {arch} PORTABLE.zip'
+                        for arch in json.loads(os.environ['ARCHITECTURES'])]
+              require(all(p.is_file() for p in assets) and set(assets) == set((preview / 'assets').iterdir()),
+                      'Unexpected or missing public release assets.')
+              notes = preview / 'release-notes.md'
+              require(notes.is_file(), 'Release notes not found.')
+              subprocess.run(['gh', 'release', 'create', version, *(str(p) for p in assets),
+                              '--repo', repo, '--draft', '--target', os.environ['GITHUB_SHA'],
+                              '--title', version, '--notes-file', str(notes)], check=True)
+
+          if __name__ == '__main__':
+              main()

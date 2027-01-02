@@ -4,8 +4,13 @@ on:
   workflow_call:
     inputs:
       installer-archive:
-        required: true
+        description: Repository-relative Inno Setup source ZIP; required unless portable-only is true.
         type: string
+        default: ''
+      portable-only:
+        description: Explicitly validate a portable distribution without installer sources.
+        type: boolean
+        default: false
       changelog-path:
         required: true
         type: string
@@ -53,6 +58,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INSTALLER_ARCHIVE: ${{ inputs.installer-archive }}
+          PORTABLE_ONLY: ${{ inputs.portable-only }}
           CHANGELOG_PATH: ${{ inputs.changelog-path }}
           EXECUTABLE: ${{ inputs.executable }}
           VERSION_SOURCE: ${{ inputs.version-source }}
@@ -267,9 +273,14 @@ jobs:
               workspace = Path(os.environ['GITHUB_WORKSPACE'])
               require(os.environ['MODE'] in ('build-only', 'draft'), 'Invalid publication mode.')
               changelog = resolve_repository_file(workspace, os.environ['CHANGELOG_PATH'])
-              installer = resolve_repository_file(workspace, os.environ['INSTALLER_ARCHIVE'])
+              portable_only = os.environ['PORTABLE_ONLY'].lower() == 'true'
+              if portable_only:
+                  require(not os.environ['INSTALLER_ARCHIVE'] and os.environ['REPLACE_APP_PAYLOAD'].lower() == 'false',
+                          'Portable preflight must not specify installer sources or replacement payloads.')
+              else:
+                  require(bool(os.environ['INSTALLER_ARCHIVE']), 'Installer source archive is required for Inno Setup releases.')
+                  installer = resolve_repository_file(workspace, os.environ['INSTALLER_ARCHIVE'])
               require(changelog.is_file(), f'Changelog not found: {changelog}')
-              require(installer.is_file(), f'Installer source archive not found: {installer}')
               text = changelog.read_text(encoding='utf-8-sig')
               version = version_from_heading(text)
               source_version = literal_source_version(workspace, os.environ['EXECUTABLE'])
@@ -278,13 +289,15 @@ jobs:
               else:
                   print('::notice::No unambiguous literal source file version; the built binary must match the preflight changelog version.')
               changelog_section(text, version)
-              validate_archive(installer, version, os.environ['REPLACE_APP_PAYLOAD'].lower() == 'true')
+              if not portable_only:
+                  validate_archive(installer, version, os.environ['REPLACE_APP_PAYLOAD'].lower() == 'true')
               if os.environ['MODE'] == 'draft':
                   require(version not in existing_versions(os.environ['GITHUB_REPOSITORY'], os.environ['GH_TOKEN']), f'Tag or release already exists for {version}.')
               with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
                   print(f'version={version}', file=output)
               with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
-                  print(f'## Release preflight passed: {version}\nChangelog and installer sources validated before compilation.', file=summary)
+                  scope = 'Changelog' if portable_only else 'Changelog and installer sources'
+                  print(f'## Release preflight passed: {version}\n{scope} validated before compilation.', file=summary)
 
 
           if __name__ == '__main__':

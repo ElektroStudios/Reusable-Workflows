@@ -1,0 +1,78 @@
+# Example caller for an AnyCPU .NET Framework application without an installer.
+name: Publish Release
+run-name: Publish Release (${{ inputs.mode == '📝 Build and create draft release' && '📝 Build and create draft release' || '📦 Build only' }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Build the portable ZIP and optionally create a draft release.'
+        type: choice
+        required: true
+        default: '📦 Build only (no release or tag)'
+        options:
+          - '📦 Build only (no release or tag)'
+          - '📝 Build and create draft release'
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    uses: ElektroStudios/Reusable-Workflows/.github/workflows/release-preflight.yml@main
+    with:
+      portable-only: true
+      changelog-path: 'Docs/CHANGELOG.md'
+      executable: 'Example.exe'
+      mode: ${{ inputs.mode == '📝 Build and create draft release' && 'draft' || inputs.mode == '📦 Build only (no release or tag)' && 'build-only' || inputs.mode }}
+
+  build:
+    needs: preflight
+    runs-on: windows-2025-vs2026
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3
+      - name: Build and stage the application
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & msbuild.exe 'Source/Example/Example.vbproj' /restore /m /t:Rebuild /p:Configuration=Release /p:Platform=AnyCPU
+          if ($LASTEXITCODE -ne 0) { throw "Build failed: $LASTEXITCODE" }
+          $source = Join-Path $env:GITHUB_WORKSPACE 'Source/Example/bin/Release'
+          $target = Join-Path $env:RUNNER_TEMP 'application/AnyCPU'
+          New-Item -ItemType Directory -Path $target -Force | Out-Null
+          Get-ChildItem -LiteralPath $source -Force | Copy-Item -Destination $target -Recurse -Force
+          if (-not (Test-Path -LiteralPath (Join-Path $target 'Example.exe') -PathType Leaf)) { throw 'Main executable missing.' }
+      # Run project-specific tests here before transferring the compiled files.
+      - name: Collect resolved dependency metadata
+        uses: ElektroStudios/Reusable-Workflows/.github/actions/collect-release-dependencies@main
+      - name: Upload application binaries
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: application
+          path: ${{ runner.temp }}/application/
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: [preflight, build]
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+    uses: ElektroStudios/Reusable-Workflows/.github/workflows/portable-release.yml@main
+    secrets:
+      VT_API_KEY: ${{ secrets.VT_API_KEY }}
+    with:
+      changelog-path: 'Docs/CHANGELOG.md'
+      executable: 'Example.exe'
+      asset-prefix: 'Example'
+      architectures: '["AnyCPU"]'
+      expected-version: ${{ needs.preflight.outputs.version }}
+      attest-artifacts: ${{ github.event.repository.private == false }}
+      mode: ${{ inputs.mode == '📝 Build and create draft release' && 'draft' || inputs.mode == '📦 Build only (no release or tag)' && 'build-only' || inputs.mode }}
