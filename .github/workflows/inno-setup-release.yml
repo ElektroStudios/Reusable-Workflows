@@ -614,7 +614,7 @@ jobs:
           def main():
               lines = []
               if os.environ['VT_ENABLED'] != 'true':
-                  lines.append('*VirusTotal reports are unavailable because automated scanning was not configured for this build.*')
+                  lines.extend(['> [!NOTE]', '>', '> VirusTotal reports are unavailable because automated scanning was not configured for this build.'])
               else:
                   reports = []
                   oversized = []
@@ -637,13 +637,12 @@ jobs:
                       lines.extend(f'| **{name}** | 🔗 [View report](<{url}>) |' for name, url in reports)
                   else:
                       if oversized:
-                          lines.append("*VirusTotal reports are unavailable for the following files because they exceed this workflow's conservative upload limit of 681,574,399 bytes per file (one byte below VirusTotal's 650 MiB limit).*")
-                          lines.append('')
-                          lines.extend(f'- **{name}** ({size:,} bytes)' for name, size in oversized)
+                          lines.extend(['> [!NOTE]', '>', "> VirusTotal reports are unavailable for the following files because they exceed this workflow's conservative upload limit of 681,574,399 bytes per file (one byte below VirusTotal's 650 MiB limit)."])
+                          lines.extend(f'> - **{name}** ({size:,} bytes)' for name, size in oversized)
                       if failed:
                           if lines:
                               lines.append('')
-                          lines.append('*Some VirusTotal reports are unavailable because the automated GitHub Actions scan could not be completed successfully.*' if oversized or reports else '*VirusTotal reports are currently unavailable because the automated GitHub Actions scan could not be completed successfully.*')
+                          lines.extend(['> [!NOTE]', '>', '> Some VirusTotal reports are unavailable because the automated GitHub Actions scan could not be completed successfully.' if oversized or reports else '> VirusTotal reports are currently unavailable because the automated GitHub Actions scan could not be completed successfully.'])
                       if reports:
                           lines.extend(['', '*Available VirusTotal reports:*', ''])
                           lines.extend(f'- **{name}**: 🔗 [View report](<{url}>)' for name, url in reports)
@@ -665,12 +664,10 @@ jobs:
           notes_path = Path(os.environ['RUNNER_TEMP']) / 'release-work' / 'release-notes.md'
           notes = notes_path.read_text(encoding='utf-8').rstrip()
           notice = (
-              '> **Note**\n'
+              '> [!NOTE]\n'
               '>\n'
               '> VirusTotal reports are shared for transparency whenever available.\n'
-              '>\n'
               '> If any antivirus detections are reported, they are false positives.\n'
-              '>\n'
               '> If you are unsure, simply do not download or run the file(s).'
           )
           notes_path.write_text(f'{notes}\n\n{notice}\n', encoding='utf-8')
