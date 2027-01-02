@@ -11,9 +11,11 @@ Open **Actions > Link Checker > Run workflow**. The scheduled scan runs every We
 | Input | Default | Description |
 | --- | --- | --- |
 | repository | empty | Check every selected public repository, or enter one repository name to check only that repository. Named selection overrides fork and archive filters. |
-| scope | readme-only | Check only root README files. Choose all-markdown manually to include every tracked Markdown document (.md, .markdown, .mdown, .mkd), including nested and generated documentation. Large repositories may contain hundreds of thousands of URLs. |
+| scope | 📄 README only (recommended) | Check only root README files. Choose 📚 All Markdown manually to include every tracked Markdown document (.md, .markdown, .mdown, .mkd), including nested and generated documentation. Large repositories may contain hundreds of thousands of URLs. |
 | include-archived | true | Include archived repositories in the global scan. |
 | include-forks | false | Include owned public forks in the global scan. |
+
+Manual run names identify the selected scope and, when provided, the repository. Scheduled runs are labelled 🕒 Weekly scheduled scan. The descriptive scope choices are mapped to the original `readme-only` and `all-markdown` command-line values.
 
 ## Read the report
 

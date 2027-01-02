@@ -1,4 +1,6 @@
 name: Link Checker
+run-name: >-
+  ${{ github.event_name == 'schedule' && 'Link Checker (🕒 Weekly scheduled scan)' || format('Link Checker ({0}{1})', (inputs.scope == '📚 All Markdown: check all Markdown files, including nested documentation (may contain hundreds of thousands of links)' || inputs.scope == 'all-markdown') && '📚 All Markdown' || '📄 README only', inputs.repository != '' && format(' | {0}', inputs.repository) || '') }}
 
 on:
   schedule:
@@ -7,22 +9,22 @@ on:
   workflow_dispatch:
     inputs:
       repository:
-        description: 'Leave empty to check all owned public repositories. Enter a repository name to check only that repository.'
+        description: '📁 Repository: leave empty to check all owned public repositories, or enter a repository name to check only that repository.'
         type: string
         default: ''
       scope:
-        description: 'readme-only (recommended): check root README files in every selected repository. all-markdown: also check all nested Markdown documentation; may contain hundreds of thousands of links.'
+        description: 'Check documentation links across public repositories and generate a detailed report of broken links.'
         type: choice
         options:
-          - readme-only
-          - all-markdown
-        default: readme-only
+          - '📄 README only (recommended): check root README files in every selected repository'
+          - '📚 All Markdown: check all Markdown files, including nested documentation (may contain hundreds of thousands of links)'
+        default: '📄 README only (recommended): check root README files in every selected repository'
       include-archived:
-        description: Include archived repositories when checking all repositories
+        description: '🗄️ Include archived repositories when checking all repositories.'
         type: boolean
         default: true
       include-forks:
-        description: Include owned forks when checking all repositories
+        description: '🍴 Include owned forks when checking all repositories.'
         type: boolean
         default: false
 
@@ -53,7 +55,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           OWNER: ${{ github.repository_owner }}
           REPOSITORY: ${{ inputs.repository }}
-          SCOPE: ${{ inputs.scope || 'readme-only' }}
+          SCOPE: >-
+            ${{ github.event_name == 'schedule' && 'readme-only' || inputs.scope == '📄 README only (recommended): check root README files in every selected repository' && 'readme-only' || inputs.scope == '📚 All Markdown: check all Markdown files, including nested documentation (may contain hundreds of thousands of links)' && 'all-markdown' || inputs.scope || 'readme-only' }}
           INCLUDE_ARCHIVED: ${{ github.event_name == 'schedule' && 'true' || format('{0}', inputs.include-archived) }}
           INCLUDE_FORKS: ${{ github.event_name == 'schedule' && 'false' || format('{0}', inputs.include-forks) }}
         run: |
