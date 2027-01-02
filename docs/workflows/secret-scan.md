@@ -17,11 +17,13 @@ Open **Actions > Secret Scan > Run workflow** on the default branch. The schedul
 | Input | Type | Default | Description |
 | --- | --- | --- | --- |
 | repository | string | empty | Scan all selected public repositories, or enter one repository name without the owner. An explicit repository overrides the archived and fork filters. |
-| mode | choice | both | Scan the current default branch snapshot and reachable Git history in one run. Optional current-only or history-only modes. |
+| mode | choice | 🔍 Full scan (recommended) | Scan the current default branch snapshot and reachable Git history in one run. Choose 🕰️ History only to scan reachable commits, or 📄 Current files only to scan the latest default-branch snapshot. |
 | include-archived | boolean | true | Include archived public repositories in global scans. |
 | include-forks | boolean | false | Include public forks owned by the account in global scans. |
 
 The scheduled run uses the defaults: archived repositories are included and forks are excluded. The GitHub REST API is paginated, so new repositories are discovered automatically. Private repositories are always excluded; never grant a broad personal access token to this public workflow.
+
+Manual run names identify the selected scan mode and, when provided, the repository. Scheduled runs are labelled 🕒 Weekly scheduled scan. The descriptive mode choices are mapped to the original `both`, `history`, and `current` command-line values.
 
 ## Reading the results
 
