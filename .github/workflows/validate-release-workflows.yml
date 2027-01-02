@@ -16,6 +16,14 @@ on:
       - 'tests/**'
       - 'scripts/**'
   workflow_dispatch:
+    inputs:
+      validation:
+        description: 'Validate the shared GitHub Actions workflows and run regression tests for release packaging, link checking and secret scanning. Does not publish releases or scan your application repositories.'
+        type: choice
+        required: true
+        default: '✅ Run validation'
+        options:
+          - '✅ Run validation'
 
 permissions:
   contents: read
